@@ -147,7 +147,10 @@ function extractClientSessionId(headers, body, scope = "") {
         const v = headerValue(headers, key);
         if (v) return v;
     }
-    const requestId = scope === "kiro" ? null : headerValue(headers, "x-client-request-id");
+    const requestId =
+        scope === "kiro" || scope === "gemini-web"
+            ? null
+            : headerValue(headers, "x-client-request-id");
     if (requestId) return requestId;
     const fromBody =
         normalizeSessionId(body?.prompt_cache_key) ||
@@ -211,13 +214,13 @@ function assistantTextSessionId(scope, body) {
  */
 export function resolveSessionIdentity({ headers, body, connectionId, workspaceId, scope = "" } = {}) {
     const client = extractClientSessionId(headers, body, scope);
-    if (client) return { sessionId: client, ephemeral: false };
+    if (client) return { sessionId: client, ephemeral: false, source: "client" };
     const fromAssistant = scope === "kiro" ? null : assistantTextSessionId(`${scope}:${connectionId || ""}`, body);
-    if (fromAssistant) return { sessionId: fromAssistant, ephemeral: false };
+    if (fromAssistant) return { sessionId: fromAssistant, ephemeral: false, source: "assistant" };
     const ws = normalizeSessionId(workspaceId);
-    if (ws) return { sessionId: ws, ephemeral: false };
-    if (scope === "kiro") return { sessionId: generateBinaryStyleId(), ephemeral: true };
-    return { sessionId: deriveSessionId(connectionId), ephemeral: false };
+    if (ws) return { sessionId: ws, ephemeral: false, source: "workspace" };
+    if (scope === "kiro") return { sessionId: generateBinaryStyleId(), ephemeral: true, source: "ephemeral" };
+    return { sessionId: deriveSessionId(connectionId), ephemeral: false, source: "connection" };
 }
 
 export function resolveSessionId(opts = {}) {

@@ -33,17 +33,32 @@ async function applyToolCallsToJsonResponse(response, requestedTools, idSeed) {
   const bodyText = await response.text();
   try {
     const json = JSON.parse(bodyText);
-    const rawContent = json?.choices?.[0]?.message?.content || "";
+    const rawMessage = json?.choices?.[0]?.message || {};
+    const rawContent = rawMessage.content || "";
+    const reasoningContent =
+      typeof rawMessage.reasoning_content === "string" && rawMessage.reasoning_content
+        ? rawMessage.reasoning_content
+        : undefined;
     const { content, toolCalls, finishReason } = buildToolAwareResult(
       rawContent,
       requestedTools,
       idSeed
     );
     if (toolCalls) {
-      json.choices[0].message = { role: "assistant", content: null, tool_calls: toolCalls };
+      json.choices[0].message = {
+        role: "assistant",
+        content: content || null,
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+        tool_calls: toolCalls,
+      };
       json.choices[0].finish_reason = finishReason;
     } else {
-      json.choices[0].message.content = content;
+      json.choices[0].message = {
+        ...rawMessage,
+        role: "assistant",
+        content,
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+      };
     }
     return new Response(JSON.stringify(json), {
       status: response.status,
@@ -59,17 +74,17 @@ async function applyToolCallsToJsonResponse(response, requestedTools, idSeed) {
 
 /**
  * Replay an already-built OpenAI `chat.completion` object as a buffered SSE
- * stream: a role chunk, one delta per tool call, then a terminal chunk carrying
- * `finish_reason`. Every `delta.tool_calls` entry carries `index` — clients
- * accumulate parallel calls by that field, and a missing index collapses them
- * into the first slot. No token-by-token streaming while tools are active.
+ * stream: a role chunk, optional reasoning chunk, one delta per tool call, then
+ * a terminal chunk carrying `finish_reason` and `usage`. Every `delta.tool_calls`
+ * entry carries `index` — clients accumulate parallel calls by that field, and
+ * a missing index collapses them into the first slot.
  */
 function toolCompletionToSseStream(completion, cid, created, model) {
   const encoder = new TextEncoder();
   const choice = completion?.choices?.[0] ?? {};
   const message = choice.message ?? {};
   const finishReason = choice.finish_reason ?? "stop";
-  const chunk = (delta, fr) =>
+  const chunk = (delta, fr, usage = undefined) =>
     encoder.encode(
       sseChunk({
         id: cid,
@@ -78,19 +93,26 @@ function toolCompletionToSseStream(completion, cid, created, model) {
         model,
         system_fingerprint: null,
         choices: [{ index: 0, delta, finish_reason: fr, logprobs: null }],
+        ...(usage ? { usage } : {}),
       })
     );
 
   return new ReadableStream({
     start(controller) {
       controller.enqueue(chunk({ role: "assistant" }, null));
+      if (typeof message.reasoning_content === "string" && message.reasoning_content) {
+        controller.enqueue(chunk({ reasoning_content: message.reasoning_content }, null));
+      }
       if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+        if (typeof message.content === "string" && message.content) {
+          controller.enqueue(chunk({ content: message.content }, null));
+        }
         message.tool_calls.forEach((call, index) => {
           controller.enqueue(chunk({ tool_calls: [{ index, ...call }] }, null));
         });
-        controller.enqueue(chunk({}, finishReason));
+        controller.enqueue(chunk({}, finishReason, completion?.usage));
       } else {
-        controller.enqueue(chunk({ content: message.content ?? "" }, finishReason));
+        controller.enqueue(chunk({ content: message.content ?? "" }, finishReason, completion?.usage));
       }
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       controller.close();

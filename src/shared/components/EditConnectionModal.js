@@ -8,6 +8,7 @@ import Button from "@/shared/components/Button";
 import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
+import { GEMINI_TIER_OPTIONS, normalizeGeminiTierInput } from "open-sse/utils/geminiTier.js";
 
 export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
   const [formData, setFormData] = useState({
@@ -25,6 +26,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [awsData, setAwsData] = useState({ profile: "", region: "", accessKeyId: "", sessionToken: "" });
   const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
   const [region, setRegion] = useState("");
+  const [geminiTier, setGeminiTier] = useState("auto");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [validating, setValidating] = useState(false);
@@ -32,7 +34,10 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (connection) {
+    if (!connection) return undefined;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
       setFormData({
         name: connection.name || "",
         priority: connection.priority || 1,
@@ -63,17 +68,31 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       // Load region for providers that support it (e.g. xiaomi-tokenplan)
       const providerCfg = AI_PROVIDERS?.[connection.provider];
       if (providerCfg?.regions) {
-        const savedRegion = connection.providerSpecificData?.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || "";
+        const savedRegion =
+          connection.providerSpecificData?.region ||
+          providerCfg.defaultRegion ||
+          providerCfg.regions[0]?.id ||
+          "";
         setRegion(savedRegion);
+      }
+      if (connection.provider === "gemini-web") {
+        setGeminiTier(
+          normalizeGeminiTierInput(connection.providerSpecificData?.geminiTier) || "auto"
+        );
       }
       setTestResult(null);
       setValidationResult(null);
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [connection, isOpen]);
 
   const isOAuth = connection?.authType === "oauth";
+  const isCookie = connection?.authType === "cookie";
   const isAzure = connection?.provider === "azure";
   const isCloudflareAi = connection?.provider === "cloudflare-ai";
+  const isGeminiWeb = connection?.provider === "gemini-web";
   const usesAwsCredentialForm = AI_PROVIDERS?.[connection?.provider]?.credentialForm === "aws";
   const isCompatible = connection
     ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
@@ -198,6 +217,13 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       if (providerRegions && region) {
         updates.providerSpecificData = buildRegionSpecificData();
       }
+      if (isGeminiWeb) {
+        updates.providerSpecificData = {
+          ...(connection?.providerSpecificData || {}),
+          ...(updates.providerSpecificData || {}),
+          geminiTier,
+        };
+      }
       
       await onSave(updates);
     } finally {
@@ -233,12 +259,16 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           <>
             <div className="flex gap-2">
               <Input
-                label="API Key"
-                type="password"
+                label={isCookie ? "Cookie Value" : "API Key"}
+                type={isCookie ? "text" : "password"}
                 value={formData.apiKey}
                 onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
-                placeholder="Enter new API key"
-                hint="Leave blank to keep the current API key."
+                placeholder={isCookie ? "Enter new cookie value" : "Enter new API key"}
+                hint={
+                  isCookie
+                    ? "Leave blank to keep the current cookie."
+                    : "Leave blank to keep the current API key."
+                }
                 className="flex-1"
               />
               <div className="pt-6">
@@ -344,6 +374,18 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
             value={region}
             onChange={(e) => setRegion(e.target.value)}
             options={providerRegions.map((r) => ({ value: r.id, label: r.label }))}
+          />
+        )}
+
+        {isGeminiWeb && (
+          <Select
+            label="Gemini Account Tier (Loại tài khoản)"
+            value={geminiTier}
+            onChange={(e) => setGeminiTier(e.target.value)}
+            options={GEMINI_TIER_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+            }))}
           />
         )}
 

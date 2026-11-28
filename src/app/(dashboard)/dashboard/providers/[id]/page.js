@@ -25,6 +25,7 @@ import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
+import ProviderApiExampleCard from "./ProviderApiExampleCard";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
@@ -36,7 +37,7 @@ const MCODE_LEASE_PROVIDERS = new Set(["minimax-code", "minimax-code-global"]);
 // Providers whose registry list is only an offline fallback: the dashboard
 // renders the live per-connection catalog from GET /api/providers/[id]/models
 // when one resolves, and falls back to the static rows otherwise.
-const LIVE_MODEL_CATALOG_PROVIDERS = new Set(["cursor", "zed", "claude", "commandcode", "antigravity"]);
+const LIVE_MODEL_CATALOG_PROVIDERS = new Set(["cursor", "zed", "claude", "commandcode", "antigravity", "gemini-web"]);
 
 const AUTO_PING_SETTINGS_KEYS = {
   claude: "claudeAutoPing",
@@ -71,6 +72,7 @@ export default function ProviderDetailPage() {
   const [customModels, setCustomModels] = useState([]);
   const [headerImgError, setHeaderImgError] = useState(false);
   const [modelTestResults, setModelTestResults] = useState({});
+  const [modelTestErrors, setModelTestErrors] = useState({});
   const [modelsTestError, setModelsTestError] = useState("");
   const [testingModelIds, setTestingModelIds] = useState(() => new Set());
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
@@ -79,6 +81,7 @@ export default function ProviderDetailPage() {
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
+  const [providerSessionSticky, setProviderSessionSticky] = useState(true);
   const [thinkingMode, setThinkingMode] = useState("auto");
   const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
@@ -98,6 +101,13 @@ export default function ProviderDetailPage() {
   const stopOneByOneRef = useRef(false);
   const [importingQoderModels, setImportingQoderModels] = useState(false);
   const [importingClineModels, setImportingClineModels] = useState(false);
+  const [selectedDemoModel, setSelectedDemoModel] = useState("");
+  const [detectingTierIds, setDetectingTierIds] = useState(() => new Set());
+  const [sessionExpiredIds, setSessionExpiredIds] = useState(() => new Set());
+  const tierProbedIdsRef = useRef(new Set());
+  const inFlightTierProbesRef = useRef(new Set());
+  const isProviderMountedRef = useRef(true);
+  const playgroundRef = useRef(null);
   const { copied, copy } = useCopyToClipboard();
 
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
@@ -337,6 +347,9 @@ export default function ProviderDetailPage() {
       const override = (settingsData.providerStrategies || {})[providerId] || {};
       setProviderStrategy(override.fallbackStrategy || null);
       setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
+      setProviderSessionSticky(
+        override.sessionSticky !== undefined ? Boolean(override.sessionSticky) : providerId === "gemini-web"
+      );
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
       setThinkingMode(thinkingCfg.mode || "auto");
@@ -386,7 +399,7 @@ export default function ProviderDetailPage() {
     }
   };
 
-  const saveProviderStrategy = async (strategy, stickyLimit) => {
+  const saveProviderStrategy = async (strategy, stickyLimit, nextSessionSticky = providerSessionSticky) => {
     try {
       const settingsRes = await fetch("/api/settings", { cache: "no-store" });
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
@@ -396,7 +409,10 @@ export default function ProviderDetailPage() {
       const override = {};
       if (strategy) override.fallbackStrategy = strategy;
       if (strategy === "round-robin" && stickyLimit !== "") {
-        override.stickyRoundRobinLimit = Number(stickyLimit) || 3;
+        override.stickyRoundRobinLimit = Math.max(1, Math.floor(Number(stickyLimit) || 1));
+      }
+      if (strategy === "round-robin" && providerId === "gemini-web") {
+        override.sessionSticky = Boolean(nextSessionSticky);
       }
 
       const updated = { ...current };
@@ -421,12 +437,17 @@ export default function ProviderDetailPage() {
     const sticky = enabled ? (providerStickyLimit || "1") : providerStickyLimit;
     if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
     setProviderStrategy(strategy);
-    saveProviderStrategy(strategy, sticky);
+    saveProviderStrategy(strategy, sticky, providerSessionSticky);
   };
 
   const handleStickyLimitChange = (value) => {
     setProviderStickyLimit(value);
-    saveProviderStrategy("round-robin", value);
+    saveProviderStrategy("round-robin", value, providerSessionSticky);
+  };
+
+  const handleSessionStickyChange = (checked) => {
+    setProviderSessionSticky(checked);
+    saveProviderStrategy("round-robin", providerStickyLimit || "1", checked);
   };
 
   const saveThinkingConfig = async (mode) => {
@@ -480,10 +501,12 @@ export default function ProviderDetailPage() {
   };
 
   useEffect(() => {
-    fetchConnections();
-    fetchAliases();
-    fetchCustomModels();
-    fetchDisabledModels();
+    queueMicrotask(() => {
+      fetchConnections();
+      fetchAliases();
+      fetchCustomModels();
+      fetchDisabledModels();
+    });
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
   // Live per-connection catalogs (cursor, zed): the static registry carries
@@ -493,19 +516,25 @@ export default function ProviderDetailPage() {
   useEffect(() => {
     const isLiveCatalog = LIVE_MODEL_CATALOG_PROVIDERS.has(providerId);
     if (!isLiveCatalog) {
-      setLiveModels([]);
-      return;
+      queueMicrotask(() => setLiveModels([]));
+      return undefined;
     }
 
     const connection = connections.find((item) => item.isActive !== false);
     if (!connection?.id) {
-      setLiveModels([]);
-      if (providerId === "zed") setLiveModelsError(null);
-      return;
+      queueMicrotask(() => {
+        setLiveModels([]);
+        if (providerId === "zed") setLiveModelsError(null);
+      });
+      return undefined;
     }
 
     let cancelled = false;
-    if (providerId === "zed") setLiveModelsError(null);
+    if (providerId === "zed") {
+      queueMicrotask(() => {
+        if (!cancelled) setLiveModelsError(null);
+      });
+    }
     fetch(`/api/providers/${connection.id}/models`, { cache: "no-store" })
       .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => null) }))
       .then(({ ok, data }) => {
@@ -981,8 +1010,106 @@ export default function ProviderDetailPage() {
   };
 
   useEffect(() => {
-    setSelectedConnectionIds((prev) => prev.filter((id) => connections.some((conn) => conn.id === id)));
+    queueMicrotask(() => {
+      setSelectedConnectionIds((prev) => prev.filter((id) => connections.some((conn) => conn.id === id)));
+    });
   }, [connections]);
+
+  useEffect(() => {
+    isProviderMountedRef.current = true;
+    return () => {
+      isProviderMountedRef.current = false;
+    };
+  }, []);
+
+  // Background auto-detect Gemini account tier (Free / Plus / Pro / Ultra) on the Providers page
+  useEffect(() => {
+    if (providerId !== "gemini-web") {
+      tierProbedIdsRef.current.clear();
+      inFlightTierProbesRef.current.clear();
+      return undefined;
+    }
+    const targets = connections.filter(
+      (conn) =>
+        conn?.id &&
+        conn.isActive !== false &&
+        !tierProbedIdsRef.current.has(conn.id) &&
+        !inFlightTierProbesRef.current.has(conn.id)
+    );
+    if (targets.length === 0) return undefined;
+
+    for (const conn of targets) {
+      inFlightTierProbesRef.current.add(conn.id);
+    }
+    queueMicrotask(() => {
+      if (!isProviderMountedRef.current) return;
+      setDetectingTierIds((prev) => {
+        const next = new Set(prev);
+        for (const conn of targets) next.add(conn.id);
+        return next;
+      });
+    });
+
+    for (const conn of targets) {
+      const signal =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(25000)
+          : undefined;
+
+      fetch(`/api/usage/${conn.id}`, { cache: "no-store", signal })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          tierProbedIdsRef.current.add(conn.id);
+          if (!isProviderMountedRef.current || !data) return;
+
+          if (data.sessionExpired === true) {
+            setSessionExpiredIds((prev) => {
+              const next = new Set(prev);
+              next.add(conn.id);
+              return next;
+            });
+          } else {
+            setSessionExpiredIds((prev) => {
+              if (!prev.has(conn.id)) return prev;
+              const next = new Set(prev);
+              next.delete(conn.id);
+              return next;
+            });
+          }
+
+          if (data.detectedTier) {
+            setConnections((prev) =>
+              prev.map((item) =>
+                item.id === conn.id
+                  ? {
+                      ...item,
+                      providerSpecificData: {
+                        ...(item.providerSpecificData || {}),
+                        detectedGeminiTier: data.detectedTier,
+                      },
+                    }
+                  : item
+              )
+            );
+          }
+        })
+        .catch(() => {
+          tierProbedIdsRef.current.add(conn.id);
+        })
+        .finally(() => {
+          inFlightTierProbesRef.current.delete(conn.id);
+          if (!isProviderMountedRef.current) return;
+          setDetectingTierIds((prev) => {
+            if (!prev.has(conn.id)) return prev;
+            const next = new Set(prev);
+            next.delete(conn.id);
+            return next;
+          });
+        });
+    }
+
+    return undefined;
+  }, [providerId, connections]);
 
   const selectedProxySummary = (() => {
     if (selectedConnections.length === 0) return "";
@@ -1103,6 +1230,40 @@ export default function ProviderDetailPage() {
                     console.log("Error updating proxy:", error);
                   }
                 }}
+                onUpdateGeminiTier={
+                  providerId === "gemini-web"
+                    ? async (nextTier) => {
+                        try {
+                          const res = await fetch(`/api/providers/${conn.id}`, {
+                            method: "PUT",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              providerSpecificData: { geminiTier: nextTier },
+                            }),
+                          });
+                          if (res.ok) {
+                            setConnections((prev) =>
+                              prev.map((c) =>
+                                c.id === conn.id
+                                  ? {
+                                      ...c,
+                                      providerSpecificData: {
+                                        ...(c.providerSpecificData || {}),
+                                        geminiTier: nextTier,
+                                      },
+                                    }
+                                  : c
+                              )
+                            );
+                          }
+                        } catch (error) {
+                          console.log("Error updating Gemini tier:", error);
+                        }
+                      }
+                    : null
+                }
+                detectingGeminiTier={detectingTierIds.has(conn.id)}
+                geminiSessionExpired={sessionExpiredIds.has(conn.id)}
                 onEdit={() => {
                   setSelectedConnection(conn);
                   setShowEditModal(true);
@@ -1178,14 +1339,77 @@ export default function ProviderDetailPage() {
       });
       const data = await res.json();
       setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
+      setModelTestErrors((prev) => {
+        const next = { ...prev };
+        if (data.ok) delete next[modelId];
+        else next[modelId] = data.error || "Model not reachable";
+        return next;
+      });
       setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
     } catch {
       setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+      setModelTestErrors((prev) => ({ ...prev, [modelId]: "Network error" }));
       setModelsTestError("Network error");
     } finally {
       setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
     }
   };
+
+  const handleTryModel = useCallback((fullModelName) => {
+    setSelectedDemoModel(fullModelName);
+    playgroundRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const playgroundAvailableModels = (() => {
+    if (isCompatible) {
+      return getProviderCustomModelRows({
+        customModels,
+        modelAliases,
+        providerAlias: providerStorageAlias,
+        type: "llm",
+      }).map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        fullModel: `${providerDisplayAlias}/${m.id}`,
+      }));
+    }
+    const allLlm = [
+      ...models,
+      ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
+    ].filter((m) => {
+      const k = getModelKind(m);
+      return !k || k === "llm";
+    });
+    const disabledSet = new Set(disabledModelIds);
+    const activeBuiltIn = allLlm.filter((m) => !disabledSet.has(m.id));
+    const customRows = getProviderCustomModelRows({
+      customModels,
+      modelAliases,
+      providerAlias: providerStorageAlias,
+      builtInModels: models,
+      type: "llm",
+    });
+    return [
+      ...customRows.map((m) => {
+        const sfx = resolveThinkingSuffix(m.id);
+        const baseFull = `${providerDisplayAlias}/${m.id}`;
+        return {
+          id: m.id,
+          name: m.name,
+          fullModel: sfx ? `${baseFull}(${sfx})` : baseFull,
+        };
+      }),
+      ...activeBuiltIn.map((m) => {
+        const sfx = resolveThinkingSuffix(m.id);
+        const baseFull = `${providerDisplayAlias}/${m.id}`;
+        return {
+          id: m.id,
+          name: m.name,
+          fullModel: sfx ? `${baseFull}(${sfx})` : baseFull,
+        };
+      }),
+    ];
+  })();
 
   const renderModelsSection = () => {
     if (isCompatible) {
@@ -1203,6 +1427,7 @@ export default function ProviderDetailPage() {
           onDeleteCustomModel={(modelId) => handleDeleteCustomModel(modelId, "llm", providerStorageAlias)}
           connections={connections}
           isAnthropic={isAnthropicCompatible}
+          onTryModel={handleTryModel}
         />
       );
     }
@@ -1243,12 +1468,14 @@ export default function ProviderDetailPage() {
               }
             }}
             testStatus={modelTestResults[model.id]}
+            testError={modelTestErrors[model.id]}
             onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
             isTesting={testingModelIds.has(model.id)}
             isCustom
             isFree={false}
             caps={getCaps(`${providerId}/${model.id}`)}
             thinkingSuffix={resolveThinkingSuffix(model.id)}
+            onTryModel={handleTryModel}
           />
         ))}
 
@@ -1269,12 +1496,14 @@ export default function ProviderDetailPage() {
               onSetAlias={(alias) => handleSetAlias(model.id, alias, providerStorageAlias)}
               onDeleteAlias={() => handleDeleteAlias(existingAlias)}
               testStatus={modelTestResults[model.id]}
+              testError={modelTestErrors[model.id]}
               onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
               isTesting={testingModelIds.has(model.id)}
               isFree={model.isFree}
               onDisable={() => handleDisableModel(model.id)}
               caps={getCaps(`${providerId}/${model.id}`)}
               thinkingSuffix={resolveThinkingSuffix(model.id)}
+              onTryModel={handleTryModel}
             />
           );
         })}
@@ -1607,16 +1836,30 @@ export default function ProviderDetailPage() {
                   onChange={handleRoundRobinToggle}
                 />
                 {providerStrategy === "round-robin" && (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-text-muted">Sticky:</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={providerStickyLimit}
-                      onChange={(e) => handleStickyLimitChange(e.target.value)}
-                      placeholder="1"
-                      className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
-                    />
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-text-muted">Sticky:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={providerStickyLimit}
+                        onChange={(e) => handleStickyLimitChange(e.target.value)}
+                        placeholder="1"
+                        className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                    {providerId === "gemini-web" && (
+                      <div
+                        className="flex items-center gap-1.5"
+                        title="Keep ongoing multi-turn chats on the same account/session for Delta-Sync; new chats still rotate across accounts and rate-limited accounts auto-failover"
+                      >
+                        <span className="text-xs text-text-muted">Keep Session</span>
+                        <Toggle
+                          checked={providerSessionSticky}
+                          onChange={handleSessionStickyChange}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1874,6 +2117,18 @@ export default function ProviderDetailPage() {
         )}
         {renderModelsSection()}
       </Card>
+
+      {/* API Example & Prompt Tester */}
+      <div ref={playgroundRef} className="scroll-mt-6">
+        <ProviderApiExampleCard
+          providerId={providerId}
+          providerDisplayAlias={providerDisplayAlias}
+          availableModels={playgroundAvailableModels}
+          connections={connections}
+          selectedModel={selectedDemoModel}
+          onSelectModel={setSelectedDemoModel}
+        />
+      </div>
 
       {bulkActionModal}
 

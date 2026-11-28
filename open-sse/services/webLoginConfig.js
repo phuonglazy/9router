@@ -5,6 +5,8 @@
 // tokenExtractionConfig: open loginUrl, poll until every required token is
 // present, then turn the browser context into a connection credential.
 
+import { isGeminiRequestCookieDomain } from "../utils/geminiCookies.js";
+
 /** @typedef {{ type: "cookie" | "localStorage", name: string }} TokenSource */
 
 export const WEB_LOGIN_CONFIGS = {
@@ -22,13 +24,41 @@ export const WEB_LOGIN_CONFIGS = {
     tokenSources: [{ type: "cookie", name: "__Secure-next-auth.session-token" }],
   },
   "gemini-web": {
-    loginUrl: "https://gemini.google.com/",
+    loginUrl: "https://gemini.google.com/app",
     cookieDomain: ".google.com",
-    // PSID alone identifies the session; PSIDTS rotates and is often absent.
+    cookieDomains: [".google.com", "gemini.google.com"],
+    cookieUrls: ["https://gemini.google.com/app", "https://gemini.google.com/usage"],
+    matchCookieDomain: (cookie) => isGeminiRequestCookieDomain(cookie?.domain),
+    // Require both __Secure-1PSID and SAPISID/__Secure-1PAPISID (needed for
+    // WebChannel SAPISIDHASH authorization) before closing the login window.
     tokenSources: [
       { type: "cookie", name: "__Secure-1PSID" },
+      { type: "cookie", name: "SAPISID", names: ["__Secure-1PAPISID", "__Secure-3PAPISID"] },
       { type: "cookie", name: "__Secure-1PSIDTS", optional: true },
     ],
+    pageCheck: async (context) => {
+      const pages = typeof context?.pages === "function" ? context.pages() : [];
+      if (!Array.isArray(pages) || pages.length === 0) return true;
+      for (const page of pages) {
+        try {
+          const url = typeof page?.url === "function" ? page.url() : "";
+          if (!/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app(?:[/?#]|$)/i.test(url)) {
+            continue;
+          }
+          if (typeof page?.evaluate !== "function") return true;
+          const signedIn = await page.evaluate(() => {
+            const wiz = window.WIZ_global_data;
+            if (wiz && Boolean(wiz.Lz8rbb === true || wiz.oPEP7c || wiz.SNlM0e)) return true;
+            const html = document.documentElement?.innerHTML || "";
+            return /"Lz8rbb"\s*:\s*true|"(?:oPEP7c|SNlM0e)"\s*:/.test(html);
+          });
+          if (signedIn) return true;
+        } catch {
+          // Page may be mid-navigation; try next tab
+        }
+      }
+      return false;
+    },
   },
   "muse-web": {
     loginUrl: "https://muse.ai/",

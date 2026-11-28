@@ -166,3 +166,7 @@ export const USAGE_SUPPORTED_PROVIDERS = REGISTRY
 export const USAGE_APIKEY_PROVIDERS = REGISTRY
   .filter(r => r.features?.usageApikey)
   .map(r => r.id);
+
+export const USAGE_COOKIE_PROVIDERS = REGISTRY
+  .filter(r => r.features?.usageCookie)
+  .map(r => r.id);

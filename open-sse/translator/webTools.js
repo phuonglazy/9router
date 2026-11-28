@@ -67,6 +67,15 @@ export function getToolNonce(tools) {
   return nonce;
 }
 
+export function setToolNonce(tools, nonce) {
+  if (!Array.isArray(tools) || tools.length === 0 || typeof nonce !== "string" || !nonce.trim()) {
+    return "";
+  }
+  const clean = nonce.trim();
+  toolNonceMap.set(tools, clean);
+  return clean;
+}
+
 function toRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value
@@ -491,6 +500,21 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
 
   const content = stripRanges(normalizedText, acceptedRanges);
   return { content, toolCalls };
+}
+
+/**
+ * Detect whether a model's text reply attempted to emit a `<tool>` / `<tool_call>` / DSML
+ * invocation block whose JSON payload failed to parse (e.g. truncated or syntax-corrupted).
+ */
+export function hasMalformedToolBlock(text, requestedTools) {
+  if (typeof text !== "string" || !text) return false;
+  const hasRawToolMarker =
+    text.includes("<tool>") ||
+    /<tool_call(?:\s|>)/i.test(text) ||
+    /<(?:｜｜DSML｜｜|\|DSML\|)\s*invoke\b/.test(text);
+  if (!hasRawToolMarker) return false;
+  const { toolCalls } = parseToolCallsFromText(text, "probe", requestedTools);
+  return !Array.isArray(toolCalls) || toolCalls.length === 0;
 }
 
 // ── Shared helpers for web-cookie executors ────────────────────────────────

@@ -195,6 +195,9 @@ export async function POST(request) {
       { status: 201 },
     );
   } catch (error) {
+    if (error?.status === 400) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     if (error?.code === "PROVIDER_NAME_CONFLICT") {
       return NextResponse.json(
         { error: error.message, code: error.code, existingId: error.existingId, existingName: error.existingName },

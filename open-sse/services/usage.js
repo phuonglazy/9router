@@ -22,6 +22,7 @@ import { getZedUsage } from "./usage/zed.js";
 import { getXiaomiMimoUsage } from "./usage/xiaomi-mimo.js";
 import { getCursorUsage } from "./usage/cursor.js";
 import { getClinepassUsage } from "./usage/clinepass.js";
+import { getGeminiWebUsage } from "./usage/gemini-web.js";
 import { resolveQoderCredentials } from "./qoderModels.js";
 import { getGlmUsage } from "./usage/glm.js";
 import { getCommandCodeUsage } from "./usage/commandcode.js";
@@ -80,6 +81,13 @@ const USAGE_HANDLERS = {
   cursor: (c) => getCursorUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   // OAuth WorkOS JWT (workos: prefix) or plain ClinePass API key — same usage-limits URL.
   clinepass: (c) => getClinepassUsage(c.accessToken, c.apiKey, c.proxyOptions),
+  "gemini-web": (c) =>
+    getGeminiWebUsage(c.connection, c.proxyOptions, {
+      force: c.force,
+      localTokenStats: c.localTokenStats,
+      onCookieRotated: c.onCookieRotated,
+      onProfileCookieRefresh: c.onProfileCookieRefresh,
+    }),
 };
 
 // Qoder intl/CN share one usage path: PATs must be exchanged to a job token
@@ -100,6 +108,7 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
   const handler = USAGE_HANDLERS[provider];
   if (!handler) return { message: `Usage API not implemented for ${provider}` };
   return await handler({
+    connection,
     provider,
     authType: connection.authType,
     accessToken,
@@ -108,5 +117,8 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
     providerDataWithProjectId,
     proxyOptions,
     force: options.force === true,
+    localTokenStats: options.localTokenStats || null,
+    onCookieRotated: options.onCookieRotated || null,
+    onProfileCookieRefresh: options.onProfileCookieRefresh || null,
   });
 }

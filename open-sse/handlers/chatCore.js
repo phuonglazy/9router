@@ -33,7 +33,7 @@ import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
-import { resolveSessionId } from "../utils/sessionManager.js";
+import { resolveSessionId, resolveSessionIdentity } from "../utils/sessionManager.js";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -66,13 +66,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
-  const sessionSeed = (() => {
+  const sessionIdentity = (() => {
     try {
-      return resolveSessionId({ headers: clientRawRequest?.headers, body, connectionId, scope: provider });
+      return resolveSessionIdentity({ headers: clientRawRequest?.headers, body, connectionId, scope: provider });
     } catch {
-      return connectionId || "";
+      return { sessionId: connectionId || "", ephemeral: false, source: "connection" };
     }
   })();
+  const sessionSeed = sessionIdentity.sessionId;
+  const explicitSessionId = sessionIdentity.source === "client" ? sessionIdentity.sessionId : null;
   const reqTag = log?.tagForSession ? log.tagForSession(sessionSeed) : (log?.nextTag ? log.nextTag() : "");
 
   const sourceFormat = sourceFormatOverride || detectFormat(body);
@@ -405,6 +407,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       stream,
       credentials,
       providerSessionId: sessionSeed,
+      explicitSessionId,
       clientTool,
       signal: streamController.signal,
       log,
@@ -474,6 +477,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             stream,
             credentials,
             providerSessionId: sessionSeed,
+            explicitSessionId,
             clientTool,
             signal: streamController.signal,
             log,

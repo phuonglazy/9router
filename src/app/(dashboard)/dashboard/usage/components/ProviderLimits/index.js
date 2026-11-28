@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useSearchParams, useRouter, usePathname } from "next/navigation";
+import Link from "next/link";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import QuotaTable from "./QuotaTable";
 import Toggle from "@/shared/components/Toggle";
@@ -40,7 +41,8 @@ import {
   QUOTA_SORT_OPTIONS,
 } from "./utils";
 import Card from "@/shared/components/Card";
-import { ConfirmModal, EditConnectionModal } from "@/shared/components";
+import { ConfirmModal, EditConnectionModal, GeminiTierBadge } from "@/shared/components";
+import { resolveGeminiTierInfo } from "open-sse/utils/geminiTier.js";
 import AutoPingScheduleModal from "@/app/(dashboard)/dashboard/providers/[id]/AutoPingScheduleModal";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
@@ -241,6 +243,7 @@ export default function ProviderLimits() {
 
         const response = await fetch(
           `/api/providers/client?${params.toString()}`,
+          { cache: "no-store" },
         );
         if (!response.ok) throw new Error("Failed to fetch connections");
 
@@ -264,7 +267,7 @@ export default function ProviderLimits() {
         return [];
       }
     },
-    [accountFilter, expiringFirst, page, pageSize, providerFilter],
+    [accountFilter, page, pageSize, providerFilter],
   );
 
   // Fetch quota for a specific connection
@@ -277,7 +280,7 @@ export default function ProviderLimits() {
         `[ProviderLimits] Fetching quota for ${provider} (${connectionId})`,
       );
       const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const response = await fetch(url);
+      const response = await fetch(url, { cache: "no-store" });
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
@@ -510,6 +513,51 @@ export default function ProviderLimits() {
     },
     [selectedConnection, fetchConnections, fetchQuota],
   );
+
+  const handleUpdateGeminiTier = useCallback(async (conn, nextTier) => {
+    if (!conn?.id) return;
+    try {
+      const res = await fetch(`/api/providers/${conn.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          providerSpecificData: { geminiTier: nextTier },
+        }),
+      });
+      if (!res.ok) return;
+      const nextPsd = {
+        ...(conn.providerSpecificData || {}),
+        geminiTier: nextTier,
+      };
+      setConnections((prev) =>
+        prev.map((item) =>
+          item.id === conn.id ? { ...item, providerSpecificData: nextPsd } : item
+        )
+      );
+      setQuotaData((prev) => {
+        const current = prev[conn.id];
+        if (!current) return prev;
+        const liveDetected =
+          current.raw?.detectedTier || nextPsd.detectedGeminiTier || null;
+        const info = resolveGeminiTierInfo(nextPsd, liveDetected);
+        return {
+          ...prev,
+          [conn.id]: {
+            ...current,
+            plan: info.planTitle,
+            raw: {
+              ...(current.raw || {}),
+              tierMode: info.mode,
+              effectiveTier: info.effectiveTier,
+              downgradeWarning: info.downgradeWarning,
+            },
+          },
+        };
+      });
+    } catch (error) {
+      console.error("Error updating Gemini tier:", error);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1204,6 +1252,48 @@ export default function ProviderLimits() {
                                 {conn.providerSpecificData.profileArn}
                               </code>
                             </button>
+                          )}
+                        </div>
+                      )}
+                      {conn.provider === "gemini-web" && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          <GeminiTierBadge
+                            providerSpecificData={conn.providerSpecificData}
+                            liveDetectedTier={quota?.raw?.detectedTier || null}
+                            onSelectTier={(nextTier) => handleUpdateGeminiTier(conn, nextTier)}
+                            detecting={Boolean(isLoading)}
+                            sessionExpired={Boolean(quota?.raw?.sessionExpired)}
+                            disabled={rowBusy}
+                            size="xs"
+                          />
+                          {conn.providerSpecificData?.profile && (
+                            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-medium text-text-muted">
+                              profile: {conn.providerSpecificData.profile}
+                            </span>
+                          )}
+                          {quota?.raw?.sessionExpired === true && !isInactive ? (
+                            <Link
+                              href="/dashboard/providers/gemini-web"
+                              title="Phiên Google đã hết hạn — bấm để mở trang Gemini Web và Login via Browser lại"
+                              className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                            >
+                              <span className="material-symbols-outlined text-[12px]">warning</span>
+                              <span>cần login lại</span>
+                            </Link>
+                          ) : (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                isInactive
+                                  ? "bg-surface-2 text-text-muted"
+                                  : conn.testStatus === "active" || conn.testStatus === "success"
+                                    ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                                    : conn.testStatus === "error" || conn.testStatus === "expired" || conn.testStatus === "unavailable"
+                                      ? "bg-red-500/10 text-red-600 dark:text-red-400"
+                                      : "bg-surface-2 text-text-muted"
+                              }`}
+                            >
+                              {isInactive ? "disabled" : conn.testStatus || "active"}
+                            </span>
                           )}
                         </div>
                       )}

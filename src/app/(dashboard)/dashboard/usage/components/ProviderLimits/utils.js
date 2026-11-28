@@ -885,6 +885,29 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "gemini-web":
+        if (data.quotas) {
+          Object.entries(data.quotas).forEach(([name, quota]) => {
+            normalizedQuotas.push({
+              name,
+              used: quota.used || 0,
+              total: quota.total || 0,
+              resetAt: quota.resetAt || null,
+              remainingPercentage: quota.remainingPercentage,
+              colorPercentage: quota.colorPercentage,
+              unlimited: quota.unlimited,
+              isCreditBalance: quota.isCreditBalance,
+              isUsageCounter: quota.isUsageCounter === true,
+              counterLabel: quota.counterLabel || null,
+              counterDetail: quota.counterDetail || null,
+              currency: quota.currency,
+              unit: quota.unit,
+              emptyMessage: quota.emptyMessage || null,
+            });
+          });
+        }
+        break;
+
       default:
         // Generic fallback for unknown providers
         if (data.quotas) {
@@ -916,6 +939,22 @@ export function parseQuotaData(provider, data) {
       "weekly sonnet (7d)": 4,
     };
     normalizedQuotas.sort((a, b) => (CLAUDE_QUOTA_ORDER[a.name] ?? 99) - (CLAUDE_QUOTA_ORDER[b.name] ?? 99));
+    return normalizedQuotas;
+  }
+
+  if (provider?.toLowerCase() === "gemini-web") {
+    const GEMINI_WEB_QUOTA_ORDER = {
+      "Current usage (5h)": 0,
+      "Weekly limit (7d)": 1,
+      "AI Credits": 2,
+      "Tokens (24h)": 3,
+      "Tokens (7d)": 4,
+    };
+    normalizedQuotas.sort(
+      (a, b) =>
+        (GEMINI_WEB_QUOTA_ORDER[a.name] ?? 99) -
+        (GEMINI_WEB_QUOTA_ORDER[b.name] ?? 99)
+    );
     return normalizedQuotas;
   }
 

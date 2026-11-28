@@ -191,12 +191,50 @@ function convertClaudeMessage(msg, opts = {}) {
           break;
 
         case CLAUDE_BLOCK.IMAGE:
-          if (block.source?.type === "base64") {
+          if (block.source?.type === "base64" && block.source?.data) {
             parts.push({
               type: OPENAI_BLOCK.IMAGE_URL,
               image_url: {
-                url: encodeDataUri(block.source.media_type, block.source.data)
+                url: encodeDataUri(block.source.media_type || "image/png", block.source.data)
               }
+            });
+          } else if (block.source?.type === "url" && block.source?.url) {
+            parts.push({
+              type: OPENAI_BLOCK.IMAGE_URL,
+              image_url: {
+                url: block.source.url
+              }
+            });
+          }
+          break;
+
+        case CLAUDE_BLOCK.DOCUMENT:
+          if (block.source?.type === "base64" && block.source?.data) {
+            parts.push({
+              type: OPENAI_BLOCK.FILE,
+              file: {
+                filename: block.title || null,
+                file_data: encodeDataUri(block.source.media_type || "application/pdf", block.source.data),
+              },
+            });
+          } else if (block.source?.type === "url" && block.source?.url) {
+            parts.push({
+              type: OPENAI_BLOCK.FILE,
+              file: {
+                filename: block.title || null,
+                file_url: block.source.url,
+              },
+            });
+          } else if (block.source?.type === "text" && typeof block.source?.data === "string") {
+            parts.push({
+              type: OPENAI_BLOCK.FILE,
+              file: {
+                filename: block.title || "document.txt",
+                file_data: encodeDataUri(
+                  block.source.media_type || "text/plain",
+                  Buffer.from(block.source.data, "utf8").toString("base64")
+                ),
+              },
             });
           }
           break;

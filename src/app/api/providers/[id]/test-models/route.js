@@ -49,13 +49,26 @@ export async function POST(request, { params }) {
     const results = [{ modelId: first.id, name: first.name || first.id, ...firstResult }];
 
     if (rest.length > 0) {
-      const restResults = await Promise.all(
-        rest.map(async (model) => {
-          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl);
-          return { modelId: model.id, name: model.name || model.id, ...result };
-        })
-      );
-      results.push(...restResults);
+      if (providerId === "gemini-web") {
+        // Run sequentially for gemini-web to avoid concurrent WebChannel collisions
+        // and BardErrorInfo 1095 burst limits on a single Google cookie account.
+        for (const model of rest) {
+          const result = await pingModelByKind(
+            `${alias}/${model.id}`,
+            model.kind || model.type || "llm",
+            baseUrl
+          );
+          results.push({ modelId: model.id, name: model.name || model.id, ...result });
+        }
+      } else {
+        const restResults = await Promise.all(
+          rest.map(async (model) => {
+            const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl);
+            return { modelId: model.id, name: model.name || model.id, ...result };
+          })
+        );
+        results.push(...restResults);
+      }
     }
 
     return NextResponse.json({ provider: providerId, connectionId: id, results });

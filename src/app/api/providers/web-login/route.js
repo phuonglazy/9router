@@ -1,9 +1,17 @@
 import { NextResponse } from "next/server";
 import { createProviderConnection, deleteProviderConnection, getProviderConnections, updateProviderConnection } from "@/models";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
-import { startWebLogin, getWebLoginStatus, cancelWebLogin, listWebLoginProfiles } from "open-sse/services/webLogin.js";
+import {
+  startWebLogin,
+  getWebLoginStatus,
+  cancelWebLogin,
+  listWebLoginProfiles,
+  deleteWebLoginProfile,
+} from "open-sse/services/webLogin.js";
 import { getWebLoginConfig, listWebLoginProviders } from "open-sse/services/webLoginConfig.js";
 import { fetchWebIdentity } from "open-sse/services/webIdentity.js";
+import { extractGeminiPsid } from "open-sse/utils/geminiCookies.js";
+import { getGeminiWebUsage } from "open-sse/services/usage/gemini-web.js";
 
 /**
  * Interactive web login: open a headed browser at the provider's login page,
@@ -44,27 +52,35 @@ export async function GET(request) {
 
       const providerName = AI_PROVIDERS[provider]?.name || provider;
       const email = identity.email || "";
-      const name = email || providerName;
       session.accountEmail = email;
       const providerSpecificData = {
         authMethod: "web-login",
+        ...(session.profile ? { profile: session.profile } : {}),
         ...(config?.credentialFrom === "localStorageValue" ? { tokenSource: "localStorage" } : {}),
       };
 
-      // Re-login refreshes the credential in place. Match by account email so a
-      // second Google account keeps its own row; providers that expose no email
-      // fall back to the single web-login row this button created.
-      const webLoginRows = (await getProviderConnections({ provider }))
-        .filter((c) => c.providerSpecificData?.authMethod === "web-login")
+      const allProviderRows = (await getProviderConnections({ provider }))
         .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-      const existing = email
-        ? webLoginRows.find((c) => c.email === email)
-        : webLoginRows.length === 1 ? webLoginRows[0] : null;
+      const webLoginRows = allProviderRows.filter((c) => c.providerSpecificData?.authMethod === "web-login");
+      const incomingPsid = provider === "gemini-web" ? extractGeminiPsid(session.credential) : "";
+
+      // Re-login refreshes the credential in place. Match by account email first;
+      // if Google omitted oPEP7c (email === ""), match by __Secure-1PSID so a
+      // second Google account never overwrites the first account's row.
+      let existing = null;
+      if (email) {
+        existing = webLoginRows.find((c) => c.email === email) || allProviderRows.find((c) => c.email === email);
+      } else if (incomingPsid) {
+        existing = allProviderRows.find((c) => extractGeminiPsid(c.apiKey || "") === incomingPsid) || null;
+      } else if (webLoginRows.length === 1) {
+        existing = webLoginRows[0];
+      }
 
       if (existing) {
+        const updatedName = email || existing.name || providerName;
         const updated = await updateProviderConnection(existing.id, {
           apiKey: session.credential,
-          name,
+          name: updatedName,
           email: email || existing.email || null,
           providerSpecificData: { ...existing.providerSpecificData, ...providerSpecificData },
           testStatus: "active",
@@ -79,6 +95,19 @@ export async function GET(request) {
           await deleteProviderConnection(duplicate.id);
         }
       } else {
+        const existingNames = new Set(
+          allProviderRows.map((c) => String(c.name || "").trim().toLowerCase()).filter(Boolean)
+        );
+        const baseName = email
+          || (session.profile && session.profile !== "default"
+            ? `${providerName} (${session.profile})`
+            : providerName);
+        let name = baseName;
+        let suffix = 2;
+        while (existingNames.has(name.toLowerCase())) {
+          name = `${baseName} #${suffix}`;
+          suffix += 1;
+        }
         const connection = await createProviderConnection({
           provider,
           authType: "cookie",
@@ -93,6 +122,35 @@ export async function GET(request) {
           allowOverwrite: false,
         });
         session.savedConnectionId = connection.id;
+      }
+      if (provider === "gemini-web" && session.savedConnectionId && session.credential) {
+        try {
+          const detectedUsage = await Promise.race([
+            getGeminiWebUsage(
+              {
+                id: session.savedConnectionId,
+                provider: "gemini-web",
+                apiKey: session.credential,
+                providerSpecificData,
+              },
+              null,
+              { force: true }
+            ),
+            new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+          ]);
+          if (detectedUsage?.detectedTier) {
+            await updateProviderConnection(session.savedConnectionId, {
+              providerSpecificData: {
+                ...(existing?.providerSpecificData || {}),
+                ...providerSpecificData,
+                detectedGeminiTier: detectedUsage.detectedTier,
+                geminiTierUpdatedAt: new Date().toISOString(),
+              },
+            });
+          }
+        } catch {
+          // Best-effort tier detection; fail-open so web login always succeeds
+        }
       }
       session.credential = undefined; // drop the secret once persisted
     } catch (error) {
@@ -131,10 +189,24 @@ export async function POST(request) {
 }
 
 // DELETE /api/providers/web-login?provider=x → cancel a running session
+// DELETE /api/providers/web-login?profile=y  → delete a saved browser profile
 export async function DELETE(request) {
+  const profile = request.nextUrl.searchParams.get("profile");
   const provider = request.nextUrl.searchParams.get("provider");
+  if (profile && !provider) {
+    try {
+      const result = deleteWebLoginProfile(profile);
+      return NextResponse.json(result);
+    } catch (error) {
+      const status = Number.isInteger(error?.status) ? error.status : 500;
+      return NextResponse.json(
+        { error: error?.message || "Failed to delete browser profile" },
+        { status }
+      );
+    }
+  }
   if (!provider) {
-    return NextResponse.json({ error: "provider is required" }, { status: 400 });
+    return NextResponse.json({ error: "provider or profile is required" }, { status: 400 });
   }
   return NextResponse.json({ cancelled: cancelWebLogin(provider) });
 }

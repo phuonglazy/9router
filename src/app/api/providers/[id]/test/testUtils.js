@@ -585,7 +585,39 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
   // header. An inconclusive probe keeps the connection active so a network
   // hiccup cannot mark a healthy session as broken.
   if (hasWebIdentityProbe(connection.provider)) {
-    const identity = await fetchWebIdentity(connection.provider, connection.apiKey || "");
+    const psd = connection.providerSpecificData || {};
+    const profileName =
+      psd.profile || (psd.authMethod === "web-login" ? "default" : null);
+    const onCookieRotated =
+      connection.id && connection.provider === "gemini-web"
+        ? async (updatedCookie) => {
+            await updateProviderConnection(connection.id, {
+              apiKey: updatedCookie,
+              testStatus: "active",
+              lastError: null,
+            }).catch(() => {});
+          }
+        : null;
+    const onProfileCookieRefresh =
+      connection.provider === "gemini-web" && profileName
+        ? async () => {
+            try {
+              const { refreshWebLoginProfileCookies } = await import(
+                "open-sse/services/webLogin.js"
+              );
+              return await refreshWebLoginProfileCookies("gemini-web", profileName);
+            } catch {
+              return null;
+            }
+          }
+        : null;
+
+    const identity = await fetchWebIdentity(connection.provider, connection.apiKey || "", {
+      proxyOptions: effectiveProxy,
+      connectionId: connection.id || null,
+      onCookieRotated,
+      onProfileCookieRefresh,
+    });
     if (identity.status === "valid") return { valid: true, error: null };
     if (identity.status === "invalid") return { valid: false, error: identity.error };
     return { valid: true, error: `Could not verify the session: ${identity.error}` };

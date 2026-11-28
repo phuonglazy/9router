@@ -191,21 +191,38 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
     return { ok: true, latencyMs, error: null, status: res.status };
   }
 
-  const res = await fetch(`${baseUrl}/api/v1/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      // 1024 tokens: reasoning models (ClinePass/kimi-k3, deepseek-v4-pro, etc.) spend
-      // their budget on chain-of-thought before emitting an answer. A tiny probe like
-      // max_tokens:16 starves the answer and yields a false "no choices" failure.
-      // See issue #3010.
-      max_tokens: 1024,
-      stream: false,
-      messages: [{ role: "user", content: "hi" }],
-    }),
-    signal: AbortSignal.timeout(15000),
-  });
+  const providerId = resolveProviderId(String(model).split("/")[0]);
+  const chatTimeoutMs = providerId === "gemini-web" ? 45000 : 15000;
+
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model,
+        // 1024 tokens: reasoning models (ClinePass/kimi-k3, deepseek-v4-pro, etc.) spend
+        // their budget on chain-of-thought before emitting an answer. A tiny probe like
+        // max_tokens:16 starves the answer and yields a false "no choices" failure.
+        // See issue #3010.
+        max_tokens: 1024,
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+      signal: AbortSignal.timeout(chatTimeoutMs),
+    });
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      return {
+        ok: false,
+        latencyMs,
+        status: 504,
+        error: `Request timed out after ${Math.round(chatTimeoutMs / 1000)}s`,
+      };
+    }
+    throw err;
+  }
   const latencyMs = Date.now() - start;
 
   const rawText = await res.text().catch(() => "");
@@ -214,7 +231,6 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
 
   // Unwrap before the choices checks below. No-op for providers that do not
   // opt in via transport.quirks.clineEnvelope.
-  const providerId = resolveProviderId(String(model).split("/")[0]);
   parsed = unwrapClineEnvelope(parsed, providerId);
 
   if (!res.ok) {

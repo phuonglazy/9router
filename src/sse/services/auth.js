@@ -31,6 +31,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
+  const softPreferredConnectionId = options?.softPreferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
@@ -144,26 +145,49 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
+    const sessionSticky =
+      providerOverride.sessionSticky !== undefined
+        ? Boolean(providerOverride.sessionSticky)
+        : providerId === "gemini-web";
 
     let connection;
-    // Pin to preferred connection if specified and available
+    // Hard pin: explicit `x-connection-id` header always takes precedence over strategy
     if (preferredConnectionId) {
       connection = availableConnections.find((c) => c.id === preferredConnectionId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
     }
+    // Soft pin: session affinity applies when strategy is NOT round-robin,
+    // OR when `sessionSticky` ("Keep Session") is enabled for this provider (default true for gemini-web)
+    if (!connection && softPreferredConnectionId && (strategy !== "round-robin" || sessionSticky)) {
+      connection = availableConnections.find((c) => c.id === softPreferredConnectionId);
+      if (connection) {
+        log.info("AUTH", `${provider} | session-pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
+      }
+    }
     if (connection) {
       // skip strategy
     } else if (strategy === "round-robin") {
-      const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
+      const rawSticky = providerOverride.stickyRoundRobinLimit ?? settings.stickyRoundRobinLimit ?? 3;
+      const stickyLimit = Math.max(1, Math.floor(Number(rawSticky) || 3));
+
+      // Strict monotonic timestamp so rapid/concurrent requests within the same millisecond
+      // still have deterministic recency ordering.
+      const maxLastUsedMs = availableConnections.reduce((max, c) => {
+        const ts = c.lastUsedAt ? new Date(c.lastUsedAt).getTime() : 0;
+        return Number.isFinite(ts) && ts > max ? ts : max;
+      }, 0);
+      const nextLastUsedAt = new Date(Math.max(Date.now(), maxLastUsedMs + 1)).toISOString();
 
       // Sort by lastUsed (most recent first) to find current candidate
       const byRecency = [...availableConnections].sort((a, b) => {
         if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
         if (!a.lastUsedAt) return 1;
         if (!b.lastUsedAt) return -1;
-        return new Date(b.lastUsedAt) - new Date(a.lastUsedAt);
+        const diff = new Date(b.lastUsedAt).getTime() - new Date(a.lastUsedAt).getTime();
+        if (diff !== 0) return diff;
+        return (a.priority || 999) - (b.priority || 999);
       });
 
       const current = byRecency[0];
@@ -174,24 +198,31 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connection = current;
         // Update lastUsedAt and increment count (await to ensure persistence)
         await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1
+          lastUsedAt: nextLastUsedAt,
+          consecutiveUseCount: currentCount + 1,
         });
       } else {
         // Pick the least recently used (excluding current if possible)
-        const sortedByOldest = [...availableConnections].sort((a, b) => {
+        const rotationPool =
+          current && current.lastUsedAt && availableConnections.length > 1
+            ? availableConnections.filter((c) => c.id !== current.id)
+            : availableConnections;
+
+        const sortedByOldest = [...rotationPool].sort((a, b) => {
           if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
           if (!a.lastUsedAt) return -1;
           if (!b.lastUsedAt) return 1;
-          return new Date(a.lastUsedAt) - new Date(b.lastUsedAt);
+          const diff = new Date(a.lastUsedAt).getTime() - new Date(b.lastUsedAt).getTime();
+          if (diff !== 0) return diff;
+          return (a.priority || 999) - (b.priority || 999);
         });
 
         connection = sortedByOldest[0];
 
         // Update lastUsedAt and reset count to 1 (await to ensure persistence)
         await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: 1
+          lastUsedAt: nextLastUsedAt,
+          consecutiveUseCount: 1,
         });
       }
     } else {

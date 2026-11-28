@@ -2,12 +2,40 @@
 import "open-sse/index.js";
 
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { getConnectionTokenSummary } from "@/lib/usageDb";
 import { getUsageForProvider } from "open-sse/services/usage.js";
+import { refreshWebLoginProfileCookies } from "open-sse/services/webLogin.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
+import REGISTRY from "open-sse/providers/registry/index.js";
+import {
+  USAGE_APIKEY_PROVIDERS,
+  USAGE_COOKIE_PROVIDERS,
+} from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+
+export const dynamic = "force-dynamic";
+
+function isUsageApikeyProvider(providerId) {
+  if (Array.isArray(USAGE_APIKEY_PROVIDERS)) {
+    return USAGE_APIKEY_PROVIDERS.includes(providerId);
+  }
+  return Array.isArray(REGISTRY) && REGISTRY.some((r) => r.id === providerId && Boolean(r.features?.usageApikey));
+}
+
+function isUsageCookieProvider(providerId) {
+  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.length > 0) {
+    return USAGE_COOKIE_PROVIDERS.includes(providerId);
+  }
+  if (
+    Array.isArray(REGISTRY) &&
+    REGISTRY.some((r) => r.id === providerId && Boolean(r.features?.usageCookie))
+  ) {
+    return true;
+  }
+  return providerId === "gemini-web";
+}
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -151,11 +179,14 @@ export async function GET(request, { params }) {
     const isApikeyAuth =
       connection.authType === "apikey" || connection.authType === "api_key";
     const isApikeyEligible =
-      isApikeyAuth && USAGE_APIKEY_PROVIDERS.includes(connection.provider);
+      isApikeyAuth && isUsageApikeyProvider(connection.provider);
+    const isCookieEligible =
+      (connection.authType === "cookie" || connection.authType === "apikey") &&
+      isUsageCookieProvider(connection.provider);
     // Lease connections borrow the desktop app's token inside the usage handler.
     const isLease = isLeaseConnection(connection);
 
-    if (!isOAuth && !isApikeyEligible && !isLease) {
+    if (!isOAuth && !isApikeyEligible && !isCookieEligible && !isLease) {
       return Response.json({ message: "Usage not available for this connection" });
     }
 
@@ -183,7 +214,53 @@ export async function GET(request, { params }) {
     }
 
     // Fetch usage from provider API
-    let usage = await getUsageForProvider(connection, proxyOptions, { force });
+    const isGeminiWeb = connection.provider === "gemini-web";
+    const localTokenStats = isGeminiWeb
+      ? await getConnectionTokenSummary(connection.id, connection.provider).catch(() => null)
+      : null;
+    const psd = connection.providerSpecificData || {};
+    const profileName =
+      psd.profile || (psd.authMethod === "web-login" ? "default" : null);
+
+    const onCookieRotated = isGeminiWeb
+      ? async (updatedCookie) => {
+          connection.apiKey = updatedCookie;
+          await updateProviderConnection(connection.id, {
+            apiKey: updatedCookie,
+            testStatus: "active",
+            lastError: null,
+            lastErrorAt: null,
+          }).catch(() => {});
+        }
+      : null;
+
+    const onProfileCookieRefresh =
+      isGeminiWeb && profileName
+        ? async (requestedProfile) =>
+            refreshWebLoginProfileCookies("gemini-web", requestedProfile || profileName)
+        : null;
+
+    let usage = await getUsageForProvider(connection, proxyOptions, {
+      force,
+      localTokenStats,
+      onCookieRotated,
+      onProfileCookieRefresh,
+    });
+
+    if (
+      isGeminiWeb &&
+      usage?.detectedTier &&
+      usage.detectedTier !== connection.providerSpecificData?.detectedGeminiTier
+    ) {
+      await updateProviderConnection(connection.id, {
+        providerSpecificData: {
+          ...(connection.providerSpecificData || {}),
+          detectedGeminiTier: usage.detectedTier,
+          geminiTierUpdatedAt: new Date().toISOString(),
+        },
+        ...(connection.testStatus === "expired" ? { testStatus: "active", lastError: null } : {}),
+      }).catch(() => {});
+    }
 
     // If provider returned an auth-expired message instead of throwing,
     // force-refresh token and retry once (OAuth only)

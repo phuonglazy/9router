@@ -16,6 +16,7 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
+import { listAccountModelsForConnection } from "open-sse/executors/gemini-web/accountState.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
@@ -604,6 +605,36 @@ const PROVIDER_MODELS_CONFIG = {
       }
       const data = await response.json();
       return { models: parseOpenAIStyleModels(data) };
+    }
+  },
+  "gemini-web": {
+    customResolver: async (connection) => {
+      try {
+        const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+        const result = await listAccountModelsForConnection({
+          connectionId: connection.id,
+          cookieStr: connection.apiKey || "",
+          authUser: connection.providerSpecificData?.authUser ?? null,
+          proxyOptions: {
+            connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+            connectionProxyUrl: proxy.connectionProxyUrl || "",
+            connectionNoProxy: proxy.connectionNoProxy || "",
+            vercelRelayUrl: proxy.vercelRelayUrl || "",
+            strictProxy: proxy.strictProxy === true,
+          },
+        });
+        if (result?.models?.length) {
+          return { models: result.models };
+        }
+      } catch (error) {
+        return {
+          models: getStaticProviderModels("gemini-web"),
+          warning: `Failed to fetch live Gemini Web models (${error.message}); using static catalog.`,
+        };
+      }
+      return {
+        models: getStaticProviderModels("gemini-web"),
+      };
     }
   }
 };

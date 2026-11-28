@@ -1,4 +1,5 @@
 import { AI_PROVIDERS } from "../shared/constants/providers.js";
+import { normalizeGeminiTierInput } from "open-sse/utils/geminiTier.js";
 
 /**
  * Detect xAI Grok models by id pattern (grok-*, Grok_*, etc).
@@ -39,6 +40,16 @@ export function normalizeProviderSpecificData(provider, body = {}, providerSpeci
     ).trim();
 
     if (baseUrl) next.baseUrl = baseUrl;
+  }
+
+  if (provider === "gemini-web" && Object.prototype.hasOwnProperty.call(next, "geminiTier")) {
+    const normalizedTier = normalizeGeminiTierInput(next.geminiTier);
+    if (!normalizedTier) {
+      const err = new Error("Invalid geminiTier. Must be auto, free, plus, pro, or ultra.");
+      err.status = 400;
+      throw err;
+    }
+    next.geminiTier = normalizedTier;
   }
 
   return Object.keys(next).length > 0 ? next : null;

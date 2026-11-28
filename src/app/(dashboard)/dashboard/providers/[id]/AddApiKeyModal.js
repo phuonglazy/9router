@@ -5,6 +5,7 @@ import PropTypes from "prop-types";
 import { Button, Badge, Input, Modal, Select } from "@/shared/components";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { planBulkAdd } from "@/shared/utils/bulkAdd";
+import { GEMINI_TIER_OPTIONS } from "open-sse/utils/geminiTier.js";
 
 const BULK_PLACEHOLDER = `name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named`;
 
@@ -15,7 +16,11 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
   const isXaiApiKey = provider === "xai" && !isCookie;
   const credentialLabel = isCookie ? "Cookie Value" : provider === "qoder" || provider === "qoder-cn" ? "Personal Access Token (PAT)" : "API Key";
   const credentialPlaceholder = isCookie
-    ? (provider === "grok-web" ? "sso=xxxxx... or just the raw value" : "eyJhbGciOi...")
+    ? (provider === "grok-web"
+      ? "sso=xxxxx... or just the raw value"
+      : provider === "gemini-web"
+        ? "__Secure-1PSID=...; SAPISID=... or paste JSON cookie export [...]"
+        : "eyJhbGciOi...")
     : (isXaiApiKey ? "xai-..." : provider === "qoder" || provider === "qoder-cn" ? "pt-..." : "");
 
   const isAzure = provider === "azure";
@@ -52,6 +57,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     sessionToken: "",
   });
   const [region, setRegion] = useState(defaultRegion);
+  const [geminiTier, setGeminiTier] = useState("auto");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -83,7 +89,9 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     ? `name1|sk-key1|acc123456\nname2|sk-key2|def789012\nsk-key-only-auto-named`
     : provider === "qoder" || provider === "qoder-cn"
       ? `name1|pt-xxxxx\nname2|pt-yyyyy\npt-only-auto-named`
-      : BULK_PLACEHOLDER;
+      : provider === "gemini-web"
+        ? `acc1@gmail.com|__Secure-1PSID=xxx; SAPISID=yyy\nacc2@gmail.com|__Secure-1PSID=aaa; SAPISID=bbb`
+        : BULK_PLACEHOLDER;
 
   const [mode, setMode] = useState("single"); // "single" | "bulk"
   const [bulkText, setBulkText] = useState("");
@@ -116,6 +124,9 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     }
     if (providerRegions && region) {
       return { region };
+    }
+    if (provider === "gemini-web") {
+      return { geminiTier };
     }
     return undefined;
   };
@@ -264,7 +275,9 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
                 ? <>One key per line. Format: <code>name|apiKey|accountId</code> or just <code>apiKey</code> (auto-named by index).</>
                 : provider === "qoder" || provider === "qoder-cn"
                   ? <>One PAT per line. Format: <code>name|pt-...</code> or just <code>pt-...</code> (auto-named by index).</>
-                  : <>One key per line. Format: <code>name|apiKey</code> or just <code>apiKey</code> (auto-named by index).</>
+                  : isCookie
+                    ? <>One cookie header per line. Format: <code>name|cookie_header</code> or just <code>cookie_header</code> (auto-named by index).</>
+                    : <>One key per line. Format: <code>name|apiKey</code> or just <code>apiKey</code> (auto-named by index).</>
               }
             </p>
             <textarea
@@ -368,6 +381,17 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
             value={region}
             onChange={(e) => setRegion(e.target.value)}
             options={providerRegions.map((r) => ({ value: r.id, label: r.label }))}
+          />
+        )}
+        {provider === "gemini-web" && (
+          <Select
+            label="Gemini Account Tier (Loại tài khoản)"
+            value={geminiTier}
+            onChange={(e) => setGeminiTier(e.target.value)}
+            options={GEMINI_TIER_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+            }))}
           />
         )}
         {isCompatible && (

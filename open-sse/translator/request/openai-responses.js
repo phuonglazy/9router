@@ -80,7 +80,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
         pendingToolResults = [];
       }
 
-      // Convert content: input_text → text, output_text → text, input_image → image_url
+      // Convert content: input_text → text, output_text → text, input_image → image_url, input_file → file
       const content = Array.isArray(item.content)
         ? item.content.map(c => {
           if (c.type === RESPONSES_ITEM.INPUT_TEXT) return { type: OPENAI_BLOCK.TEXT, text: c.text };
@@ -88,6 +88,17 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
           if (c.type === RESPONSES_ITEM.INPUT_IMAGE) {
             const url = c.image_url || c.file_id || "";
             return { type: OPENAI_BLOCK.IMAGE_URL, image_url: { url, detail: c.detail || "auto" } };
+          }
+          if (c.type === "input_file") {
+            return {
+              type: OPENAI_BLOCK.FILE,
+              file: {
+                filename: c.filename || null,
+                file_data: c.file_data || undefined,
+                file_url: c.file_url || undefined,
+                file_id: c.file_id || undefined,
+              },
+            };
           }
           return c;
         })

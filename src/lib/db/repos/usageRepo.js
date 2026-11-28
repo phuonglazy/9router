@@ -813,3 +813,115 @@ export async function getRecentLogs(limit = 200) {
     return [];
   }
 }
+
+/**
+ * Normalize a single `usageHistory` row's token total for `getConnectionTokenSummary`,
+ * stripping the legacy +2000 context buffer from pre-fix `gemini-web` estimated rows.
+ */
+export function normalizeHistoricalRowTokenBreakdown(row) {
+  if (!row || typeof row !== "object") {
+    return { prompt: 0, completion: 0, total: 0 };
+  }
+  const tk = typeof row.tokens === "string" ? parseJson(row.tokens, {}) : row.tokens || {};
+  let prompt = Number(
+    row.promptTokens ?? row.prompt_tokens ?? tk?.prompt_tokens ?? tk?.input_tokens ?? 0
+  );
+  const completion = Number(
+    row.completionTokens ??
+      row.completion_tokens ??
+      tk?.completion_tokens ??
+      tk?.output_tokens ??
+      0
+  );
+  if (!Number.isFinite(prompt) || prompt < 0) prompt = 0;
+  const safeCompletion = Number.isFinite(completion) && completion >= 0 ? completion : 0;
+
+  if (
+    row.provider === "gemini-web" &&
+    tk?.skipContextBuffer !== true &&
+    row.skipContextBuffer !== true &&
+    prompt > 2000
+  ) {
+    prompt = Math.max(1, prompt - 2000);
+  }
+  return {
+    prompt,
+    completion: safeCompletion,
+    total: prompt + safeCompletion,
+  };
+}
+
+export function normalizeHistoricalRowTokens(row) {
+  return normalizeHistoricalRowTokenBreakdown(row).total;
+}
+
+export async function getConnectionTokenSummary(connectionId, provider = null) {
+  const emptySummary = {
+    tokens24h: 0,
+    promptTokens24h: 0,
+    completionTokens24h: 0,
+    tokens7d: 0,
+    promptTokens7d: 0,
+    completionTokens7d: 0,
+    requests24h: 0,
+    requests7d: 0,
+  };
+  if (!connectionId) {
+    return emptySummary;
+  }
+  try {
+    const db = await getAdapter();
+    const cutoff24h = new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
+    const cutoff7d = new Date(Date.now() - PERIOD_MS["7d"]).toISOString();
+    const hasProviderFilter = typeof provider === "string" && provider.trim().length > 0;
+    const rows = hasProviderFilter
+      ? db.all(
+          `SELECT timestamp, provider, promptTokens, completionTokens, tokens
+           FROM usageHistory
+           WHERE connectionId = ? AND timestamp >= ? AND provider = ?`,
+          [String(connectionId), cutoff7d, provider.trim()]
+        )
+      : db.all(
+          `SELECT timestamp, provider, promptTokens, completionTokens, tokens
+           FROM usageHistory
+           WHERE connectionId = ? AND timestamp >= ?`,
+          [String(connectionId), cutoff7d]
+        );
+
+    let tokens24h = 0;
+    let promptTokens24h = 0;
+    let completionTokens24h = 0;
+    let tokens7d = 0;
+    let promptTokens7d = 0;
+    let completionTokens7d = 0;
+    let requests24h = 0;
+    let requests7d = 0;
+
+    for (const r of rows || []) {
+      const { prompt, completion, total } = normalizeHistoricalRowTokenBreakdown(r);
+      tokens7d += total;
+      promptTokens7d += prompt;
+      completionTokens7d += completion;
+      requests7d += 1;
+      if (r.timestamp >= cutoff24h) {
+        tokens24h += total;
+        promptTokens24h += prompt;
+        completionTokens24h += completion;
+        requests24h += 1;
+      }
+    }
+
+    return {
+      tokens24h,
+      promptTokens24h,
+      completionTokens24h,
+      tokens7d,
+      promptTokens7d,
+      completionTokens7d,
+      requests24h,
+      requests7d,
+    };
+  } catch {
+    return emptySummary;
+  }
+}

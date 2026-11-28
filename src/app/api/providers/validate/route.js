@@ -13,6 +13,7 @@ import {
   getNousApiKeyValidationError,
   isNousApiKeyAccepted,
 } from "open-sse/services/nous.js";
+import { hasWebIdentityProbe, fetchWebIdentity } from "open-sse/services/webIdentity.js";
 import { normalizeProviderId } from "@/lib/providerNormalization";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
@@ -642,7 +643,28 @@ export async function POST(request) {
           break;
         }
 
+        case "gemini-web":
+        case "chatgpt-web":
+        case "deepseek-web":
+        case "muse-web":
+        case "uc-web": {
+          const identity = await fetchWebIdentity(provider, apiKey);
+          isValid = identity.status === "valid";
+          if (!isValid) {
+            error = identity.error || "Invalid or expired session cookie";
+          }
+          break;
+        }
+
         default: {
+          if (hasWebIdentityProbe(provider)) {
+            const identity = await fetchWebIdentity(provider, apiKey);
+            isValid = identity.status === "valid";
+            if (!isValid) {
+              error = identity.error || "Invalid or expired session cookie";
+            }
+            break;
+          }
           // Generic probe for OpenAI-compatible providers (config-driven from PROVIDERS)
           const cfg = PROVIDERS[provider];
           if (!cfg || cfg.format !== "openai" || !cfg.baseUrl) {

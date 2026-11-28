@@ -4,10 +4,10 @@ import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import PropTypes from "prop-types";
-import { Badge, Toggle, Tooltip } from "@/shared/components";
+import { Badge, GeminiTierBadge, Toggle, Tooltip } from "@/shared/components";
 import CooldownTimer from "./CooldownTimer";
 
-export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPing = null }) {
+export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onUpdateGeminiTier = null, detectingGeminiTier = false, geminiSessionExpired = false, onEdit, onDelete, oneByOneStatus = null, autoPing = null }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const proxyDropdownRef = useRef(null);
@@ -156,14 +156,21 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [modelLockUntil]);
+  }, [connection, modelLockUntil]);
 
   // Determine effective status (override unavailable if cooldown expired)
   const effectiveStatus = (connection.testStatus === "unavailable" && !isCooldown)
     ? "active"  // Cooldown expired u2192 treat as active
     : connection.testStatus;
+  const isGeminiSessionExpired =
+    connection.provider === "gemini-web" &&
+    geminiSessionExpired === true &&
+    connection.isActive !== false;
 
-  const getStatusVariant = () => getConnectionStatusVariant(connection.isActive, effectiveStatus);
+  const getStatusVariant = () => {
+    if (isGeminiSessionExpired) return "warning";
+    return getConnectionStatusVariant(connection.isActive, effectiveStatus);
+  };
 
   const getOneByOneVariant = () => {
     if (!oneByOneStatus) return "default";
@@ -212,11 +219,28 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
           )}
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
             <Badge variant={getStatusVariant()} size="sm" dot>
-              {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
+              {connection.isActive === false
+                ? "disabled"
+                : isGeminiSessionExpired
+                  ? "cần login lại"
+                  : (effectiveStatus || "Unknown")}
             </Badge>
             <Badge variant="default" size="sm">
               {authLabel}
             </Badge>
+            {connection.provider === "gemini-web" && (
+              <GeminiTierBadge
+                providerSpecificData={connection.providerSpecificData}
+                onSelectTier={onUpdateGeminiTier}
+                detecting={detectingGeminiTier}
+                sessionExpired={geminiSessionExpired}
+              />
+            )}
+            {connection.providerSpecificData?.profile && connection.provider === "gemini-web" && (
+              <Badge variant="default" size="sm">
+                profile: {connection.providerSpecificData.profile}
+              </Badge>
+            )}
             {hasAnyProxy && (
               <Badge variant={proxyBadgeVariant} size="sm">
                 Proxy
@@ -357,6 +381,9 @@ ConnectionRow.propTypes = {
   onMoveDown: PropTypes.func.isRequired,
   onToggleActive: PropTypes.func.isRequired,
   onUpdateProxy: PropTypes.func,
+  onUpdateGeminiTier: PropTypes.func,
+  detectingGeminiTier: PropTypes.bool,
+  geminiSessionExpired: PropTypes.bool,
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
   oneByOneStatus: PropTypes.shape({

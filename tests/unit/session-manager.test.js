@@ -171,7 +171,43 @@ describe("resolveSessionId", () => {
     });
 
     expect(generated.ephemeral).toBe(true);
-    expect(explicit).toEqual({ sessionId: "client-sess-123", ephemeral: false });
+    expect(generated.source).toBe("ephemeral");
+    expect(explicit).toEqual({ sessionId: "client-sess-123", ephemeral: false, source: "client" });
+  });
+
+  it("reports accurate resolveSessionIdentity.source values and ignores x-client-request-id for gemini-web", () => {
+    const fromClient = resolveSessionIdentity({
+      headers: { "x-session-id": "explicit-gweb-1" },
+      body: bodyWithUserOnly,
+      connectionId: "conn1",
+      scope: "gemini-web",
+    });
+    expect(fromClient).toEqual({ sessionId: "explicit-gweb-1", ephemeral: false, source: "client" });
+
+    // x-client-request-id is per-request trace metadata, NOT a conversation session for gemini-web
+    const withReqId = resolveSessionIdentity({
+      headers: { "x-client-request-id": "trace-req-999" },
+      body: bodyWithUserOnly,
+      connectionId: "conn1",
+      scope: "gemini-web",
+    });
+    expect(withReqId.sessionId).not.toBe("trace-req-999");
+    expect(withReqId.source).toBe("connection");
+
+    const fromAssistant = resolveSessionIdentity({
+      body: bodyWithAssistant,
+      connectionId: "conn1",
+      scope: "gemini-web",
+    });
+    expect(fromAssistant.source).toBe("assistant");
+
+    const fromWorkspace = resolveSessionIdentity({
+      body: {},
+      connectionId: "conn1",
+      workspaceId: "ws-gweb-1",
+      scope: "gemini-web",
+    });
+    expect(fromWorkspace).toEqual({ sessionId: "ws-gweb-1", ephemeral: false, source: "workspace" });
   });
 
   it("does not switch Kiro headerless requests to assistant-text session ids mid-conversation", () => {

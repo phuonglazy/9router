@@ -1,43 +1,85 @@
 // GeminiWebExecutor — Gemini Web Session Provider
 //
-// Routes requests through Google Gemini's web interface using browser
-// cookies + Playwright automation. Translates between OpenAI chat
-// completions format and Gemini's web UI.
+// Chat completions (`execute`) run directly over Google Gemini's HTTP WebChannel
+// `processSession` protocol (`geminiweb-pa.clients6.google.com/v1/processSession`)
+// with per-account `/app` bootstrap, `otAQ7b` model discovery, thinking levels
+// (`Low=1`, `Medium=4`, `High=2`), vision image uploads, prompt-emulated tool
+// calling, background `__Secure-1PSIDTS` cookie rotation, and multi-turn session
+// affinity.
 //
-// Auth: Cookie-based (__Secure-1PSID + __Secure-1PSIDTS from gemini.google.com)
-// Method: Playwright browser automation
-//
-// Note: Streaming is pseudo-streaming — waits for full Gemini response then
-// sends as single SSE chunk. Gemini's StreamGenerate endpoint returns complete
-// responses, not chunked streams.
+// Image generation (`generateMedia`) retains the Playwright flow for `gemini-image`.
 
+import crypto from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
-import { isMissingBrowserExecutable, resolveSystemChromeExecutable, launchChromiumWithFallback } from "./browserExecutableCheck.js";
+import {
+  isMissingBrowserExecutable,
+  resolveSystemChromeExecutable,
+  launchChromiumWithFallback,
+} from "./browserExecutableCheck.js";
 import { loadRuntimeDep } from "../services/lazyRuntime.js";
-import { normalizeGeminiCookieInput } from "../utils/geminiCookies.js";
+import {
+  normalizeGeminiCookieInput,
+  parseGeminiCookieMap,
+  serializeCookieMap,
+} from "../utils/geminiCookies.js";
 import { toPlaywrightCookies } from "../utils/webCookieAuth.js";
-import { prepareToolMessages } from "../translator/webTools.js";
+import {
+  getToolNonce,
+  hasMalformedToolBlock,
+  parseToolCallsFromText,
+  prepareToolMessages,
+  setToolNonce,
+} from "../translator/webTools.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
-import {
-  checkGeminiWebUnsupportedControls,
-  GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
-  isForcingToolChoice,
-  requestsThinkingBudget,
-} from "./gemini-web/capabilities.js";
-import {
-  describeModeSelectionFailure,
-  selectGeminiExtendedThinking,
-  selectGeminiModel,
-} from "./gemini-web/modeSelection.js";
-import { readReplyState, waitForGeminiReply } from "./gemini-web/domCapture.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
+import {
+  ensureAccountReady,
+  fetchAccountMetadata,
+  invalidateAccountMetadata,
+} from "./gemini-web/accountState.js";
+import {
+  buildActiveTaskAnchor,
+  compactHandoffMessages,
+  extractSessionGoalSummary,
+} from "./gemini-web/contextOptimizer.js";
+import {
+  ChannelAuthError,
+  DEFAULT_THINKING_LEVEL,
+  DEFAULT_THINKING_LEVEL_IDS,
+  getThinkingLevelsForModel,
+  PROCESS_SESSION_URL,
+  resolveAccountModel,
+  resolveClientModelId,
+  resolveLegacyModel,
+  resolveThinkingLevelId,
+  splitPublicModel,
+  THINKING_LEVELS,
+  validateModelAccess,
+} from "./gemini-web/protocol.js";
+import {
+  clearConnectionConversationState,
+  computeConversationSkeletonFingerprint,
+  computeMessagesFingerprint,
+  computeSystemFingerprint,
+  computeToolsFingerprint,
+  getConversationState,
+  getNonSystemMessages,
+  isMultiTurnBody,
+  saveConversationState,
+} from "./gemini-web/sessionStore.js";
+import {
+  extractAttachmentsFromMessages,
+  runGeminiWebChatTurn,
+  uploadGeminiAttachments,
+} from "./gemini-web/webChannel.js";
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 const GEMINI_URL = "https://gemini.google.com/app";
-/** Response-label fallback when no `model` was requested at all. */
-const DEFAULT_MODEL_ID = "gemini-2.5-pro";
+const DEFAULT_MODEL_ID = "gemini-3.8-flash";
+const MAX_HANDOFF_ATTACHMENTS = 10;
+export const PERIODIC_ANCHOR_INTERVAL = 12;
 
 export { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
 
@@ -46,85 +88,156 @@ const GEMINI_USER_AGENT =
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-// Module-level (not a per-request closure) so browserLease's
-// `slot.launch === launch` check reuses the process instead of relaunching.
 async function launchGeminiChromium(options) {
   const { chromium } = await loadRuntimeDep("playwright-core");
   const executablePath = resolveSystemChromeExecutable();
-  return launchChromiumWithFallback(chromium, { ...options, ...(executablePath ? { executablePath } : {}) });
+  return launchChromiumWithFallback(chromium, {
+    ...options,
+    ...(executablePath ? { executablePath } : {}),
+  });
 }
 
-function formatChatCompletion(content, model, finishReason = "stop") {
+function estimateTextTokenCount(text) {
+  const str = String(text || "");
+  if (!str) return 0;
+  let effectiveChars = 0;
+  for (const ch of str) {
+    const code = ch.codePointAt(0) || 0;
+    // CJK Unified Ideographs / Kana / Hangul (~1 token per character = 4 units)
+    if (
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      effectiveChars += 4;
+    } else if (
+      (code >= 0x00c0 && code <= 0x024f) ||
+      (code >= 0x1e00 && code <= 0x1eff)
+    ) {
+      // Accented Latin / Vietnamese characters tokenize ~25% denser than plain ASCII
+      effectiveChars += 1.25;
+    } else {
+      effectiveChars += 1;
+    }
+  }
+  return Math.max(1, Math.ceil(effectiveChars / 4));
+}
+
+/**
+ * Estimate token usage for Gemini Web responses without adding the +2000 context buffer
+ * (`skipContextBuffer: true`) so 9Router's `saveUsageStats`, Quota Tracker, and Prompt Tester
+ * record actual token consumption.
+ */
+export function estimateGeminiWebTokens(promptText = "", contentText = "", reasoningText = "") {
+  const promptStr = String(promptText || "");
+  const contentStr = String(contentText || "");
+  const reasoningStr = String(reasoningText || "");
+  const prompt_tokens = Math.max(1, estimateTextTokenCount(promptStr));
+  const reasoning_tokens = reasoningStr ? estimateTextTokenCount(reasoningStr) : 0;
+  const text_tokens = contentStr ? estimateTextTokenCount(contentStr) : 0;
+  const completion_tokens = text_tokens + reasoning_tokens > 0 ? text_tokens + reasoning_tokens : 0;
+  const total_tokens = prompt_tokens + completion_tokens;
+  return {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens,
+    estimated: true,
+    skipContextBuffer: true,
+    ...(reasoning_tokens > 0 ? { completion_tokens_details: { reasoning_tokens } } : {}),
+  };
+}
+
+function formatChatCompletion(
+  content,
+  model,
+  finishReason = "stop",
+  reasoningContent = "",
+  usage = null
+) {
+  const message = {
+    role: "assistant",
+    content: content ?? "",
+    ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+  };
+  const resolvedUsage = usage || estimateGeminiWebTokens("", content, reasoningContent);
   return {
     id: `chatcmpl-${Date.now()}`,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finishReason, logprobs: null }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    choices: [{ index: 0, message, finish_reason: finishReason, logprobs: null }],
+    usage: resolvedUsage,
   };
 }
 
-function formatStreamChunk(content, model, finishReason = null) {
+function formatStreamChunk(
+  content,
+  model,
+  finishReason = null,
+  reasoningContent = null,
+  chunkId = null,
+  created = null,
+  usage = undefined
+) {
+  const delta = {};
+  if (reasoningContent) delta.reasoning_content = reasoningContent;
+  if (content) delta.content = content;
   return {
-    id: `chatcmpl-${Date.now()}`,
+    id: chunkId || `chatcmpl-${Date.now()}`,
     object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
+    created: created || Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, delta: content ? { content } : {}, finish_reason: finishReason }],
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+    ...(usage ? { usage } : {}),
   };
+}
+
+function extractMessageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (part) =>
+          part &&
+          (part.type === "text" || part.type === "input_text") &&
+          typeof part.text === "string"
+      )
+      .map((part) => part.text)
+      .join("\n");
+  }
+  return "";
 }
 
 /**
- * Flatten the OpenAI-style multi-turn `messages[]` into the single plain-text
- * prompt typed into the Gemini web UI.
- *
- * gemini-web drives a real browser page and captures only the FIRST
- * `StreamGenerate` response, so it has no upstream conversation id to thread
- * across turns. It is therefore a stateless, single-turn provider: flattening
- * the full history into one prompt is the accepted fallback so the web UI
- * still sees the conversation.
- *
- * Single-turn requests with NO system message are preserved byte-for-byte
- * (only the final user message is returned). A single-turn request that DOES
- * carry a system message prepends it the same way the multi-turn branch does.
- * Multi-turn requests emit a labeled transcript:
- *
- *   System:
- *   <system text>
- *
- *   Previous conversation:
- *   User: ...
- *   Assistant: ...
- *
- *   Current user message:
- *   <last user message>
+ * Flatten OpenAI-style multi-turn `messages[]` into a structured plain-text prompt
+ * for full handoff turns (`conversation = null`) on Gemini Web.
  */
-export function buildGeminiPrompt(messages) {
-  const textMessages = messages.filter(
-    (m) => typeof m.content === "string" && m.content.trim().length > 0
-  );
+export function buildGeminiPrompt(messages, { taskAnchor = "" } = {}) {
+  if (!Array.isArray(messages)) return "";
+  const normalizedMessages = messages
+    .map((m) => ({
+      role: m?.role,
+      content: extractMessageText(m?.content),
+    }))
+    .filter((m) => typeof m.content === "string" && m.content.trim().length > 0);
 
-  const userMessages = textMessages.filter((m) => m.role === "user");
+  const userMessages = normalizedMessages.filter((m) => m.role === "user");
   const lastUser = userMessages[userMessages.length - 1];
   const lastUserContent = lastUser?.content ?? "";
-  const lastUserIdx = lastUser ? textMessages.lastIndexOf(lastUser) : -1;
+  const lastUserIdx = lastUser ? normalizedMessages.lastIndexOf(lastUser) : -1;
 
-  // Prior conversation = every user/assistant turn before the final user turn.
-  const priorTurns = textMessages.filter(
+  const priorTurns = normalizedMessages.filter(
     (m, i) => i < lastUserIdx && (m.role === "user" || m.role === "assistant")
   );
 
-  const systemText = textMessages
-    .filter((m) => m.role === "system")
+  const systemText = normalizedMessages
+    .filter((m) => m.role === "system" || m.role === "developer")
     .map((m) => m.content)
     .join("\n\n");
 
-  // Single-turn (no earlier user/assistant turns) with no system message:
-  // byte-for-byte the original single-message derivation.
   if (priorTurns.length === 0 && !systemText) return lastUserContent;
-
-  // Single-turn with a system message: prepend it instead of dropping it.
   if (priorTurns.length === 0) return `System:\n${systemText}\n\n${lastUserContent}`;
 
   const historyLines = priorTurns.map(
@@ -133,48 +246,95 @@ export function buildGeminiPrompt(messages) {
 
   const parts = [];
   if (systemText) parts.push(`System:\n${systemText}`);
-  parts.push(`Previous conversation:\n${historyLines.join("\n\n")}`);
+  parts.push(
+    `Previous conversation:\n<conversation_history>\n${historyLines.join("\n\n")}\n</conversation_history>`
+  );
+  if (taskAnchor) parts.push(taskAnchor);
   parts.push(`Current user message:\n${lastUserContent}`);
   return parts.join("\n\n");
 }
 
 /**
- * Build the plain-text prompt typed into the Gemini web UI when a tool
- * contract is active — every system message (the client's own instruction(s)
- * plus the synthetic tool contract that `prepareToolMessages()` appends last)
- * prepended, in order, to the last user message. gemini-web only ever sends
- * a single flat string (no native message array), so the tool contract and
- * the user's ask are concatenated.
- *
- * Everything except the current ask has to be rendered: an assistant turn that
- * called a tool and the `role: "tool"` result for it are the only evidence
- * Gemini Web gets that the tool already ran. Dropping them made the model
- * re-issue the same call with a fresh id, looping until the client's tool
- * limit stopped it.
- *
- * The boundary must be the current ask itself, not "everything before it": a
- * tool round usually arrives as `system, user, assistant(tool_calls), tool`
- * with NO message after the result, so slicing at `lastUserIdx` threw away the
- * very turns the fix was for.
+ * Build the structured plain-text prompt when prompt-emulated tool calling is active
+ * on a full handoff turn (`conversation = null`).
  */
-export function buildGeminiToolPrompt(effectiveMessages) {
+export function buildGeminiToolPrompt(
+  effectiveMessages,
+  { toolNonce = "", taskAnchor = "" } = {}
+) {
+  if (!Array.isArray(effectiveMessages)) return "";
   const toolPrompt = effectiveMessages
-    .filter((m) => m.role === "system" && typeof m.content === "string")
-    .map((m) => m.content)
+    .filter((m) => (m?.role === "system" || m?.role === "developer") && extractMessageText(m?.content))
+    .map((m) => extractMessageText(m.content))
     .join("\n\n");
-  const lastUserIdx = effectiveMessages.map((m) => m.role).lastIndexOf("user");
+  const lastUserIdx = effectiveMessages.map((m) => m?.role).lastIndexOf("user");
+  let lastTurnIdx = -1;
+  for (let i = effectiveMessages.length - 1; i >= 0; i -= 1) {
+    const role = effectiveMessages[i]?.role;
+    if (role && role !== "system" && role !== "developer") {
+      lastTurnIdx = i;
+      break;
+    }
+  }
+
+  // When the latest conversational turn is an assistant tool_call or a `role: "tool"` result
+  // (i.e. `lastTurnIdx > lastUserIdx`), keep strict chronological order so the user's initial
+  // request stays at the top instead of being re-appended after the tool result.
+  if (lastTurnIdx > lastUserIdx) {
+    const chronological = [];
+    for (const m of effectiveMessages) {
+      if (!m || m.role === "system" || m.role === "developer") continue;
+      const textContent = extractMessageText(m.content);
+      if (textContent && textContent.trim()) {
+        if (m.role === "user") chronological.push(`User: ${textContent}`);
+        else if (m.role === "assistant") chronological.push(`Assistant: ${textContent}`);
+        else if (m.role === "tool") {
+          const id = typeof m.tool_call_id === "string" ? m.tool_call_id : "";
+          chronological.push(
+            id ? `Tool result [${id}]: ${textContent}` : `Tool result: ${textContent}`
+          );
+        }
+      }
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      for (const call of calls) {
+        const name = typeof call.function?.name === "string" ? call.function.name : "tool";
+        const args =
+          typeof call.function?.arguments === "string" ? call.function.arguments : "{}";
+        const id = typeof call.id === "string" ? ` [${call.id}]` : "";
+        chronological.push(`Assistant requested tool${id}: ${name}(${args})`);
+      }
+    }
+
+    const parts = [];
+    if (toolPrompt) parts.push(toolPrompt);
+    if (chronological.length > 0) {
+      parts.push(
+        `Previous conversation:\n<conversation_history>\n${chronological.join("\n\n")}\n</conversation_history>`
+      );
+    }
+    if (taskAnchor) parts.push(taskAnchor);
+    const nonceReminder = toolNonce
+      ? ` If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${toolNonce}"}</tool>.`
+      : "";
+    parts.push(
+      `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded; perform the next step or give the final answer.${nonceReminder}`
+    );
+    return parts.join("\n\n");
+  }
+
   const lastUserMsg = lastUserIdx >= 0 ? effectiveMessages[lastUserIdx] : undefined;
-  const userText = typeof lastUserMsg?.content === "string" ? lastUserMsg.content : "";
+  const userText = extractMessageText(lastUserMsg?.content);
 
   const prior = [];
   for (const [index, m] of effectiveMessages.entries()) {
-    if (index === lastUserIdx) continue; // rendered below as the current ask
-    if (typeof m.content === "string" && m.content.trim()) {
-      if (m.role === "user") prior.push(`User: ${m.content}`);
-      else if (m.role === "assistant") prior.push(`Assistant: ${m.content}`);
+    if (!m || index === lastUserIdx) continue;
+    const textContent = extractMessageText(m.content);
+    if (textContent && textContent.trim()) {
+      if (m.role === "user") prior.push(`User: ${textContent}`);
+      else if (m.role === "assistant") prior.push(`Assistant: ${textContent}`);
       else if (m.role === "tool") {
         const id = typeof m.tool_call_id === "string" ? m.tool_call_id : "";
-        prior.push(id ? `Tool result [${id}]: ${m.content}` : `Tool result: ${m.content}`);
+        prior.push(id ? `Tool result [${id}]: ${textContent}` : `Tool result: ${textContent}`);
       }
     }
     const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
@@ -186,28 +346,133 @@ export function buildGeminiToolPrompt(effectiveMessages) {
     }
   }
 
-  // Single-turn: system contract + the current ask.
   if (prior.length === 0) return toolPrompt ? `${toolPrompt}\n\n${userText}` : userText;
 
   const parts = [];
   if (toolPrompt) parts.push(toolPrompt);
-  parts.push(`Previous conversation:\n${prior.join("\n\n")}`);
+  parts.push(
+    `Previous conversation:\n<conversation_history>\n${prior.join("\n\n")}\n</conversation_history>`
+  );
+  if (taskAnchor) parts.push(taskAnchor);
   parts.push(`Current user message:\n${userText}`);
   return parts.join("\n\n");
 }
 
 /**
- * Tool mode: wrap the buffered Gemini response text in the standard OpenAI
- * completion shape, then delegate to the shared `buildToolModeResponse()` —
- * parses `<tool>{...}</tool>` blocks out of the text into `tool_calls`
- * (malformed JSON degrades to ordinary `content`, never throws) and replays
- * either buffered JSON or a terminal SSE chunk depending on `stream`.
+ * Build a lightweight Delta-Sync prompt containing ONLY the newly appended messages
+ * (`deltaMessages`) when continuing an active server-side `[cid, rid, rcid]` session.
  */
-export async function buildGeminiToolResponse(responseText, requestedTools, stream, model, cid, created) {
-  const bufferedJson = new Response(JSON.stringify(formatChatCompletion(responseText, model)), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
+export function buildGeminiDeltaPrompt(
+  deltaMessages,
+  { hasTools = false, toolNonce = "", requestedTools = [], goalAnchor = "" } = {}
+) {
+  if (!Array.isArray(deltaMessages) || deltaMessages.length === 0) return "";
+
+  const onlySingleUser = deltaMessages.length === 1 && deltaMessages[0]?.role === "user";
+  let bodyText = "";
+
+  if (onlySingleUser) {
+    bodyText = extractMessageText(deltaMessages[0].content);
+  } else {
+    const blocks = [];
+    for (const m of deltaMessages) {
+      if (!m) continue;
+      const textContent = extractMessageText(m.content);
+      if (m.role === "tool") {
+        const id = typeof m.tool_call_id === "string" && m.tool_call_id ? m.tool_call_id : "";
+        blocks.push(
+          id ? `Tool result [${id}]:\n${textContent}` : `Tool result:\n${textContent}`
+        );
+      } else if (m.role === "user" && textContent.trim()) {
+        blocks.push(`User: ${textContent}`);
+      } else if (textContent.trim()) {
+        blocks.push(textContent);
+      }
+    }
+    bodyText = blocks.join("\n\n");
+  }
+
+  const cleanGoal = typeof goalAnchor === "string" ? goalAnchor.trim() : "";
+  const anchorBlock = cleanGoal
+    ? `[Session goal anchor: ${cleanGoal} — stay aligned with this objective and do not repeat completed steps.]`
+    : "";
+
+  if (!hasTools) {
+    if (!bodyText) return anchorBlock;
+    return anchorBlock ? `${bodyText}\n\n${anchorBlock}` : bodyText;
+  }
+
+  const toolNamesHint =
+    Array.isArray(requestedTools) && requestedTools.length > 0
+      ? requestedTools
+          .map((t) => t?.function?.name)
+          .filter(Boolean)
+          .slice(0, 12)
+          .join(", ")
+      : "";
+  const nonceClause = toolNonce ? `, "_nonce": "${toolNonce}"` : "";
+  const lastRole = deltaMessages[deltaMessages.length - 1]?.role;
+
+  if (lastRole === "tool") {
+    const closing = `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded; perform the next step or give the final answer. If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool>.`;
+    return [bodyText, anchorBlock, closing].filter(Boolean).join("\n\n");
+  }
+
+  if (!bodyText) return "";
+  const reminder = `[Client protocol reminder: client tools${toolNamesHint ? ` (${toolNamesHint})` : ""} remain active via <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool>.]`;
+  return [bodyText, anchorBlock, reminder].filter(Boolean).join("\n\n");
+}
+
+function buildDefaultAttachmentPrompt(attachments) {
+  const allImages = attachments.every((att) => {
+    const mime = String(att?.mimeType || "").toLowerCase();
+    const url = String(att?.url || "").toLowerCase();
+    return mime.startsWith("image/") || url.startsWith("data:image/");
   });
+  const hasVideo = attachments.some((att) => {
+    const mime = String(att?.mimeType || "").toLowerCase();
+    const url = String(att?.url || "").toLowerCase();
+    return mime.startsWith("video/") || url.startsWith("data:video/");
+  });
+  return allImages
+    ? "Describe this image."
+    : hasVideo
+      ? "Analyze the attached video."
+      : "Analyze the attached file(s).";
+}
+
+function isRecoverableDeltaSessionError(err) {
+  if (!err) return false;
+  if (err.geminiErrorCode === 1050 || err.geminiErrorCode === 1052) return true;
+  if (err.code === "MODEL_MODE_REFUSED" || err.status === 400) return true;
+  const msg = String(err.message || "").toLowerCase();
+  if (msg.includes("1050") || msg.includes("inconsistent with the conversation")) return true;
+  if (err.status === 502 && msg.includes("without a response")) return true;
+  return false;
+}
+
+/**
+ * Tool mode: wrap the buffered Gemini response text in the standard OpenAI
+ * completion shape, then delegate to the shared `buildToolModeResponse()`.
+ */
+export async function buildGeminiToolResponse(
+  responseText,
+  requestedTools,
+  stream,
+  model,
+  cid,
+  created,
+  promptText = "",
+  reasoningText = ""
+) {
+  const usage = estimateGeminiWebTokens(promptText, responseText, reasoningText);
+  const bufferedJson = new Response(
+    JSON.stringify(formatChatCompletion(responseText, model, "stop", reasoningText, usage)),
+    {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }
+  );
   return buildToolModeResponse(bufferedJson, requestedTools, stream, {
     cid,
     created,
@@ -216,20 +481,13 @@ export async function buildGeminiToolResponse(responseText, requestedTools, stre
   });
 }
 
+// ─── Playwright Helpers (retained for `generateMedia`) ──────────────────────
+
 const GEMINI_APP_ERROR_TEXT =
   /something went wrong|try again later|unusual traffic|verify you are human/i;
 const GEMINI_QUOTA_TEXT =
   /used all of your requests|quota will reset|quota exceeded|reached your limit/i;
 
-/**
- * Watch the app's batchexecute RPCs for a quota rejection.
- *
- * When an account is out of requests Gemini does not render the composer — it
- * replies inside a background XHR and bounces the page to the marketing root,
- * which is indistinguishable from a dead session by page content alone.
- *
- * @returns {() => string|null} read the captured quota message, if any
- */
 function watchGeminiQuota(page) {
   let quota = null;
   const onResponse = (res) => {
@@ -238,7 +496,8 @@ function watchGeminiQuota(page) {
       .text()
       .then((text) => {
         if (!GEMINI_QUOTA_TEXT.test(text)) return;
-        quota = "Gemini says this account is out of quota: \"You've used all of your requests for this feature\" — wait for the reset, or add another account";
+        quota =
+          'Gemini says this account is out of quota: "You\'ve used all of your requests for this feature" — wait for the reset, or add another account';
       })
       .catch(() => {});
   };
@@ -246,30 +505,17 @@ function watchGeminiQuota(page) {
   return () => quota;
 }
 
-/**
- * Detect a Gemini app page that loaded but cannot serve a conversation.
- *
- * gemini.google.com/app bounces back to the marketing root when it refuses the
- * session (expired Google cookie, Gemini Apps Activity off, flagged account),
- * and the "Chat with Gemini" button then surfaces a generic error card. Both
- * cases otherwise only show up as an opaque `waitForSelector` timeout, so name
- * the real cause instead.
- *
- * @returns {Promise<null | string>} null when the composer is usable, else a message
- */
 async function geminiAppBlocker(page, readQuota = () => null) {
   const composer = await page.locator(".ql-editor, [contenteditable='true']").count();
   if (composer > 0) return null;
   const quota = readQuota();
   if (quota) return quota;
-  const text = await page.evaluate(() => document.body?.innerText?.slice(0, 2000) ?? "").catch(() => "");
+  const text = await page
+    .evaluate(() => document.body?.innerText?.slice(0, 2000) ?? "")
+    .catch(() => "");
   if (GEMINI_APP_ERROR_TEXT.test(text)) {
-    return "Gemini refused the request (\"Something went wrong\") — the Google account cannot open Gemini. Sign in again, or enable Gemini Apps Activity for the account";
+    return 'Gemini refused the request ("Something went wrong") — the Google account cannot open Gemini. Sign in again, or enable Gemini Apps Activity for the account';
   }
-  // Session refused: /app lands on the marketing splash (no route match, or a
-  // visible "Chat with Gemini" CTA when the bounce kept the /app URL). The
-  // quota RPC lands ~1s after the bounce, so give it a moment before blaming
-  // the session — otherwise an out-of-quota account reads as "sign in again".
   const url = page.url();
   const marketing = /chat with gemini/i.test(text) || !/\/app(\/|$|\?)/.test(url);
   if (marketing) {
@@ -283,22 +529,12 @@ async function geminiAppBlocker(page, readQuota = () => null) {
   return null;
 }
 
-/**
- * Open the Gemini app with the quota watcher already attached — the rejection
- * RPC fires during the initial load, so attaching after `goto` misses it.
- *
- * @returns {Promise<() => string|null>} quota reader for waitForGeminiComposer
- */
 async function openGeminiApp(page) {
   const readQuota = watchGeminiQuota(page);
   await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded", timeout: 20000 });
   return readQuota;
 }
 
-/**
- * Wait for the composer, polling so a refused session is reported by cause
- * instead of as a bare selector timeout.
- */
 async function waitForGeminiComposer(page, readQuota = () => null, timeout = 10000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -313,37 +549,9 @@ async function waitForGeminiComposer(page, readQuota = () => null, timeout = 100
   const quota = readQuota();
   if (quota) throw new Error(quota);
   const url = page.url();
-  throw new Error(`Gemini composer did not appear within ${Math.round(timeout / 1000)}s (final URL: ${url})`);
-}
-
-/**
- * Parse cookie string, stripping attributes (Path, Domain, Expires, etc.)
- * Input: full browser cookie string or just "name=value; name2=value2"
- * Output: array of { name, value } pairs
- */
-function parseCookies(raw) {
-  return raw
-    .split(";")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => {
-      const eqIdx = part.indexOf("=");
-      if (eqIdx === -1) return null;
-      const name = part.substring(0, eqIdx).trim();
-      const value = part.substring(eqIdx + 1).trim();
-      // Skip cookie attributes that aren't name=value pairs
-      if (!name || !value) return null;
-      const lowerName = name.toLowerCase();
-      if (
-        ["path", "domain", "expires", "max-age", "secure", "httponly", "samesite"].includes(
-          lowerName
-        )
-      ) {
-        return null;
-      }
-      return { name, value };
-    })
-    .filter(Boolean);
+  throw new Error(
+    `Gemini composer did not appear within ${Math.round(timeout / 1000)}s (final URL: ${url})`
+  );
 }
 
 function readCredentialString(value) {
@@ -367,10 +575,9 @@ function readProviderSpecificString(providerSpecificData, keys) {
   return "";
 }
 
-function resolveGeminiWebCookie(credentials) {
+export function resolveGeminiWebCookie(credentials) {
   const directCookie =
-    readCredentialString(credentials?.apiKey) ||
-    readCredentialString(credentials?.cookie);
+    readCredentialString(credentials?.apiKey) || readCredentialString(credentials?.cookie);
   if (directCookie) return normalizeGeminiCookieInput(directCookie);
 
   const providerSpecificData = credentials?.providerSpecificData;
@@ -379,20 +586,38 @@ function resolveGeminiWebCookie(credentials) {
 
   const psid = readProviderSpecificString(providerSpecificData, ["__Secure-1PSID"]);
   const psidts = readProviderSpecificString(providerSpecificData, ["__Secure-1PSIDTS"]);
+  const sapisid = readProviderSpecificString(providerSpecificData, [
+    "SAPISID",
+    "__Secure-1PAPISID",
+  ]);
   return [
     psid ? normalizeGeminiCookieInput(psid, "__Secure-1PSID") : "",
     psidts ? normalizeGeminiCookieInput(psidts, "__Secure-1PSIDTS") : "",
+    sapisid ? normalizeGeminiCookieInput(sapisid, "SAPISID") : "",
   ]
     .filter(Boolean)
     .join("; ");
 }
 
 function errorResponse(status, error, extraHeaders = {}) {
-  return new Response(JSON.stringify({ error }), {
+  const payload =
+    typeof error === "string"
+      ? { error: { message: error, code: status } }
+      : { error };
+  return new Response(JSON.stringify(payload), {
     status,
     headers: { "Content-Type": "application/json", ...extraHeaders },
   });
 }
+
+// Masked debug headers so `reqLogger.logTargetRequest` never writes raw cookies,
+// SAPISIDHASH, or X-Server-Token to disk/console logs.
+const MASKED_LOG_HEADERS = {
+  "Content-Type": "application/x-www-form-urlencoded",
+  Cookie: "[REDACTED]",
+  Authorization: "[REDACTED]",
+  "X-Server-Token": "[REDACTED]",
+};
 
 // ─── Executor ───────────────────────────────────────────────────────────────
 
@@ -403,345 +628,934 @@ export class GeminiWebExecutor extends BaseExecutor {
 
   /**
    * testConnection — validates the cookie format without making a network call
-   * or launching Playwright. Returns true when the cookie is non-empty and
-   * contains at least one name=value pair with a non-empty value.
+   * or launching Playwright.
    */
   async testConnection(credentials) {
     try {
       const cookie = resolveGeminiWebCookie(credentials);
       if (!cookie) return false;
-      const pairs = parseCookies(cookie);
-      return pairs.some((p) => p.value.length > 0);
+      const cookieMap = parseGeminiCookieMap(cookie);
+      return cookieMap.size > 0;
     } catch {
       return false;
     }
   }
 
-  async execute({ model, body, stream, credentials, signal, log }) {
+  /**
+   * parseError — converts `Retry-After` header (e.g. 90s for BardErrorInfo 1095 burst limit)
+   * into `resetsAtMs` so `parseUpstreamError` and `markAccountUnavailable` lock the account
+   * for the full cooldown duration instead of the 1s default backoff.
+   */
+  parseError(response, bodyText) {
+    let message = "";
+    if (typeof bodyText === "string" && bodyText.trim()) {
+      try {
+        const parsed = JSON.parse(bodyText);
+        message =
+          parsed?.error?.message ||
+          parsed?.message ||
+          (typeof parsed?.error === "string" ? parsed.error : "") ||
+          bodyText;
+      } catch {
+        message = bodyText;
+      }
+    }
+    const retryAfterRaw =
+      response?.headers?.get?.("Retry-After") ??
+      response?.headers?.get?.("retry-after") ??
+      null;
+    const retryAfterSec = retryAfterRaw !== null ? Number(retryAfterRaw) : Number.NaN;
+    const resetsAtMs =
+      Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Date.now() + retryAfterSec * 1000
+        : undefined;
+
+    return {
+      status: response?.status || 502,
+      message: typeof message === "string" ? message : JSON.stringify(message),
+      ...(resetsAtMs ? { resetsAtMs } : {}),
+    };
+  }
+
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    providerSessionId,
+    explicitSessionId,
+    signal,
+    log,
+    proxyOptions,
+  }) {
     const requestBody = body || {};
-
-    // The current Gemini web client is agentic: it only uses its own built-in
-    // tools (web search, weather, canvas …) and answers around prompt-level
-    // tool contracts instead of emitting calls — verified live across plausible
-    // and implausible tool shapes. Fail fast with a clean 400
-    // rather than a doomed emulation.
-    const requestedTools = requestBody.tools;
-    const requestedFunctions = requestBody.functions;
-    if (requestedTools != null && (!Array.isArray(requestedTools) || requestedTools.length > 0)) {
-      return {
-        response: errorResponse(400, "Gemini Web does not support OpenAI function tools"),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
-      };
-    }
-    if (requestedFunctions != null && (!Array.isArray(requestedFunctions) || requestedFunctions.length > 0)) {
-      return {
-        response: errorResponse(400, "Gemini Web does not support legacy function tools"),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
-      };
-    }
-
-    // `reasoning_effort` (Extended Thinking): eligible Gemini accounts DO
-    // expose a real Extended Thinking toggle in the UI, so it is attempted,
-    // verified via read-back, and only THEN rejected if it cannot be confirmed.
-    const wantsExtendedThinking = requestsThinkingBudget(requestBody.reasoning_effort);
+    const rawRequestedModelId =
+      String(model || requestBody.model || DEFAULT_MODEL_ID)
+        .replace(/^gemini-web\//i, "")
+        .replace(/^gweb\//i, "")
+        .trim() || DEFAULT_MODEL_ID;
+    const parenThinkingMatch = /\(([^()]+)\)\s*$/.exec(rawRequestedModelId);
+    const parenThinkingLevel = parenThinkingMatch ? parenThinkingMatch[1].trim() : null;
+    const requestedModelId =
+      rawRequestedModelId.replace(/\([^()]+\)\s*$/, "").trim() || DEFAULT_MODEL_ID;
 
     const cookie = resolveGeminiWebCookie(credentials);
-    if (!cookie) {
+    const cookieMap = parseGeminiCookieMap(cookie);
+    if (!cookie || cookieMap.size === 0) {
       return {
         response: errorResponse(401, "Missing Gemini cookies"),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
+        url: PROCESS_SESSION_URL,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: requestedModelId },
       };
     }
 
-    const messages = requestBody.messages || [];
+    if (requestBody.tools != null && !Array.isArray(requestBody.tools)) {
+      return {
+        response: errorResponse(400, "Invalid tools parameter: expected an array"),
+        url: PROCESS_SESSION_URL,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: requestedModelId },
+      };
+    }
 
-    // gemini-web is stateless (a fresh /app page per request), so the full
-    // multi-turn history is flattened into the single prompt to preserve prior
-    // context across turns.
-    const prompt = buildGeminiPrompt(messages);
+    // Support legacy `functions` array by normalizing into `tools`
+    const normalizedBody =
+      !requestBody.tools && Array.isArray(requestBody.functions) && requestBody.functions.length > 0
+        ? {
+            ...requestBody,
+            tools: requestBody.functions.map((fn) => ({ type: "function", function: fn })),
+          }
+        : requestBody;
 
-    // A system-only request (no user message at all) must still 400 — since
-    // the system text is prepended, `prompt` alone is no longer a reliable
-    // "no user message" signal.
+    const messages = Array.isArray(normalizedBody.messages) ? normalizedBody.messages : [];
     const hasUserMessage = messages.some(
-      (m) => m.role === "user" && typeof m.content === "string" && m.content.trim().length > 0
+      (m) =>
+        m?.role === "user" &&
+        (extractMessageText(m.content).trim().length > 0 ||
+          extractAttachmentsFromMessages([m]).length > 0)
     );
 
-    if (!prompt || !hasUserMessage) {
+    if (!hasUserMessage) {
       return {
         response: errorResponse(400, "No user message found"),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
+        url: PROCESS_SESSION_URL,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: requestedModelId },
       };
     }
 
-    // Resolved up front — also drives the in-browser mode-selection step
-    // below, before anything is typed.
-    const modelId = model || DEFAULT_MODEL_ID;
+    const connectionId = credentials?.connectionId || null;
+    const authUser = credentials?.providerSpecificData?.authUser ?? null;
 
-    let browser = null;
-    let context = null;
-    let abortBrowser = null;
+    // Resolve explicit session key without ever falling back to `deriveSessionId(connectionId)`
+    // (which is shared account-wide when called via `chatCore.js`).
+    const sessionKey =
+      explicitSessionId !== undefined
+        ? explicitSessionId || requestBody.session_id || requestBody.conversation_id || null
+        : providerSessionId || requestBody.session_id || requestBody.conversation_id || null;
+    const hasExplicitSessionKey = Boolean(sessionKey);
+
+    const onCookieRotated = connectionId
+      ? async (updatedCookieHeader) => {
+          try {
+            const { updateProviderConnection } = await import("@/lib/localDb");
+            await updateProviderConnection(connectionId, {
+              apiKey: updatedCookieHeader,
+              testStatus: "active",
+              lastError: null,
+            });
+          } catch {
+            /* fail-open when DB is unavailable */
+          }
+        }
+      : null;
+
+    const profileName =
+      credentials?.providerSpecificData?.profile ||
+      (credentials?.providerSpecificData?.authMethod === "web-login" ? "default" : null);
+    const onProfileCookieRefresh = profileName
+      ? async () => {
+          try {
+            const { refreshWebLoginProfileCookies } = await import("../services/webLogin.js");
+            return await refreshWebLoginProfileCookies("gemini-web", profileName);
+          } catch {
+            return null;
+          }
+        }
+      : null;
+
     try {
       if (signal?.aborted) {
-        throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException("Request aborted", "AbortError");
       }
-      const { acquireGeminiBrowser } = await import("./gemini-web/browserLease.js");
-      browser = await acquireGeminiBrowser(launchGeminiChromium);
-      // Holder so the abort listener keeps working after the streaming path
-      // moves context ownership into the ReadableStream.
-      const session = { context: null };
-      abortBrowser = () => {
-        void session.context?.close().catch(() => {});
-      };
-      signal?.addEventListener("abort", abortBrowser, { once: true });
 
-      context = await browser.newContext({
-        userAgent: GEMINI_USER_AGENT,
+      const state = await ensureAccountReady({
+        connectionId,
+        cookieStr: cookie,
+        proxyOptions,
+        authUser,
+        onCookieRotated,
+        onProfileCookieRefresh,
+        signal,
       });
-      session.context = context;
 
-      await context.addCookies(toPlaywrightCookies(cookie, ".google.com"));
-
-      const page = await context.newPage();
-
-      const readQuota = await openGeminiApp(page);
-      if (signal?.aborted) {
-        throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+      const [, suffixLevel] = splitPublicModel(requestedModelId);
+      let resolvedModel = resolveAccountModel(requestedModelId, state.accountModels);
+      let expandedThinking = false;
+      if (!(resolvedModel in (state.accountModels || {}))) {
+        const legacy = resolveLegacyModel(resolvedModel);
+        resolvedModel = resolveAccountModel(legacy.model, state.accountModels);
+        expandedThinking = legacy.expandedThinking;
       }
-      // The composer selector is the readiness check. A fixed sleep ran even
-      // when the editor was already there, and still raced a slow load.
-      await waitForGeminiComposer(page, readQuota);
 
-      // Verify the requested Gemini UI mode is actually active BEFORE anything
-      // is typed. `gemini-3.1-pro` is the mode gemini.google.com/app already
-      // opens to (no interaction attempted); every other advertised model is
-      // switched to and its active-mode indicator is read back — a confirmed
-      // match is required, or the request is rejected instead of silently
-      // running the account default under the requested model's label.
-      if (model) {
-        const modelSelection = await selectGeminiModel(page, modelId);
-        if (!modelSelection.confirmed) {
-          log?.warn?.(
-            "GEMINI-WEB",
-            `Rejected request: could not confirm Gemini UI mode for "${modelId}" (${modelSelection.reason})`
+      // Resolve thinking level from explicit `thinking_level`, `reasoning_effort`,
+      // `reasoning.effort`, `generationConfig.thinkingConfig.thinkingLevel`,
+      // `thinkingConfig.thinkingLevel`, or the model suffix (`-low`/`-medium`/`-high`).
+      // Treat `"auto"` cleanly as no explicit override instead of rejecting with HTTP 400.
+      const rawThinkingInput =
+        requestBody.thinking_level ??
+        requestBody.reasoning_effort ??
+        (typeof requestBody.reasoning === "object" ? requestBody.reasoning?.effort : null) ??
+        requestBody.generationConfig?.thinkingConfig?.thinkingLevel ??
+        requestBody.thinkingConfig?.thinkingLevel ??
+        parenThinkingLevel ??
+        null;
+
+      const normalizedThinkingInput =
+        typeof rawThinkingInput === "string" &&
+        (rawThinkingInput.trim() === "" || rawThinkingInput.trim().toLowerCase() === "auto")
+          ? null
+          : rawThinkingInput;
+
+      const rawThinkingLevel =
+        normalizedThinkingInput ??
+        (suffixLevel ? suffixLevel.charAt(0).toUpperCase() + suffixLevel.slice(1) : null);
+
+      let thinkingLevelId = resolveThinkingLevelId(
+        requestedModelId,
+        rawThinkingLevel,
+        state.accountModels
+      );
+      if (thinkingLevelId === null) {
+        if (rawThinkingLevel !== null && rawThinkingLevel !== undefined) {
+          const selectable = getThinkingLevelsForModel(requestedModelId, state.accountModels)
+            .map((item) => item.label)
+            .join(", ");
+          const badLevelErr = new Error(
+            `Unknown thinking level '${rawThinkingLevel}'; expected one of ${selectable}`
           );
-          return {
-            response: errorResponse(
-              400,
-              {
-                message: describeModeSelectionFailure(modelId, modelSelection.reason),
-                type: "invalid_request_error",
-                code: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
-              }
-            ),
-            url: GEMINI_URL,
-            headers: {},
-            transformedBody: body,
-          };
+          badLevelErr.status = 400;
+          throw badLevelErr;
         }
+        thinkingLevelId = expandedThinking
+          ? DEFAULT_THINKING_LEVEL_IDS.High
+          : DEFAULT_THINKING_LEVEL_IDS[DEFAULT_THINKING_LEVEL];
       }
 
-      // Extended Thinking: same detect-and-verify, fail-closed pattern as
-      // model selection above — attempted only when requested, never assumed
-      // available.
-      if (wantsExtendedThinking) {
-        const thinkingSelection = await selectGeminiExtendedThinking(page);
-        if (!thinkingSelection.confirmed) {
-          log?.warn?.(
-            "GEMINI-WEB",
-            `Rejected request: could not confirm Extended Thinking is available (${thinkingSelection.reason})`
+      const clientModelId = resolveClientModelId(resolvedModel, state.accountModels);
+      const selectableLevels = getThinkingLevelsForModel(requestedModelId, state.accountModels);
+      const thinkingLevelLabel =
+        selectableLevels.find((item) => item.id === thinkingLevelId)?.label ||
+        THINKING_LEVELS.find((item) => item.id === thinkingLevelId)?.label ||
+        DEFAULT_THINKING_LEVEL;
+
+      validateModelAccess(resolvedModel, {
+        accountStatus: state.accountStatus,
+        accountModels: state.accountModels,
+        allowModelFallback: Boolean(requestBody.allow_model_fallback),
+        publicLabel: requestedModelId,
+      });
+
+      const nonSystemMessages = getNonSystemMessages(messages);
+      const systemHash = computeSystemFingerprint(messages);
+      const toolsHash = computeToolsFingerprint(normalizedBody.tools);
+      const multiTurn = isMultiTurnBody(requestBody);
+      const hasRequestedTools =
+        Array.isArray(normalizedBody.tools) && normalizedBody.tools.length > 0;
+
+      const refreshMetadataFn = async () => {
+        invalidateAccountMetadata(connectionId, cookie);
+        try {
+          await fetchAccountMetadata(state, { proxyOptions, authUser, signal });
+        } catch (metaErr) {
+          if (metaErr?.status === 401 && typeof onProfileCookieRefresh === "function") {
+            const refreshed = await onProfileCookieRefresh().catch(() => null);
+            if (refreshed) {
+              const nextMap = parseGeminiCookieMap(refreshed);
+              if (nextMap.get("__Secure-1PSID")) {
+                state.cookieMap = nextMap;
+                if (typeof onCookieRotated === "function") {
+                  await onCookieRotated(serializeCookieMap(state.cookieMap)).catch(() => {});
+                }
+                await fetchAccountMetadata(state, { proxyOptions, authUser, signal });
+                return;
+              }
+            }
+          }
+          throw metaErr;
+        }
+      };
+
+      const prepareTurnExecution = async (forceFull = false) => {
+        const explicitConv = !forceFull ? requestBody.conversation || null : null;
+        const savedConversation = !forceFull
+          ? explicitConv ||
+            getConversationState(sessionKey, connectionId, requestedModelId, requestBody)
+          : null;
+
+        let sessionMode = "full";
+        let activeConversation = null;
+        let prompt = "";
+        let turnAttachments = [];
+        let hasTools = false;
+        let requestedTools = normalizedBody.tools;
+        let activeToolNonce = "";
+
+        if (!forceFull && (explicitConv || (savedConversation && hasExplicitSessionKey && !multiTurn))) {
+          sessionMode = "stateful";
+          activeConversation = savedConversation;
+          if (hasRequestedTools && savedConversation?.toolNonce) {
+            setToolNonce(normalizedBody.tools, savedConversation.toolNonce);
+          }
+          if (
+            !explicitConv &&
+            savedConversation?.systemHash === systemHash &&
+            savedConversation?.toolsHash === toolsHash &&
+            nonSystemMessages.length > 0
+          ) {
+            hasTools = hasRequestedTools;
+            activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+            turnAttachments = extractAttachmentsFromMessages(nonSystemMessages);
+            let baseUserMsg = nonSystemMessages;
+            if (!extractMessageText(nonSystemMessages[0]?.content) && turnAttachments.length > 0) {
+              baseUserMsg = [
+                {
+                  ...nonSystemMessages[0],
+                  content: buildDefaultAttachmentPrompt(turnAttachments),
+                },
+              ];
+            }
+            prompt = buildGeminiDeltaPrompt(baseUserMsg, {
+              hasTools,
+              toolNonce: activeToolNonce,
+              requestedTools,
+            });
+          } else {
+            const prepared = prepareToolMessages(normalizedBody, messages);
+            hasTools = prepared.hasTools;
+            requestedTools = prepared.requestedTools;
+            activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+            turnAttachments = extractAttachmentsFromMessages(nonSystemMessages);
+            prompt = hasTools
+              ? buildGeminiToolPrompt(prepared.effectiveMessages, { toolNonce: activeToolNonce })
+              : buildGeminiPrompt(messages);
+          }
+        } else if (!forceFull && savedConversation && multiTurn) {
+          const sentCount = savedConversation.sentNonSystemCount;
+          const hasValidPrefixCount =
+            Number.isInteger(sentCount) &&
+            sentCount > 0 &&
+            nonSystemMessages.length > sentCount;
+
+          let prefixMatches = false;
+          if (hasValidPrefixCount) {
+            const prefixSlice = nonSystemMessages.slice(0, sentCount);
+            const prefixMatchesExact =
+              computeMessagesFingerprint(prefixSlice) === savedConversation.sentNonSystemHash;
+            const prefixMatchesSkeleton =
+              Boolean(savedConversation.sentSkeletonHash) &&
+              computeConversationSkeletonFingerprint(prefixSlice) ===
+                savedConversation.sentSkeletonHash;
+            prefixMatches = prefixMatchesExact || prefixMatchesSkeleton;
+          }
+
+          const canDelta =
+            savedConversation.systemHash === systemHash &&
+            savedConversation.toolsHash === toolsHash &&
+            prefixMatches;
+
+          if (canDelta) {
+            const deltaStart =
+              nonSystemMessages[sentCount]?.role === "assistant" ||
+              nonSystemMessages[sentCount]?.role === "model"
+                ? sentCount + 1
+                : sentCount;
+            const deltaMessages = nonSystemMessages.slice(deltaStart);
+            const hasIntermediateAssistant = deltaMessages.some(
+              (m) => m?.role === "assistant" || m?.role === "model"
+            );
+
+            if (deltaMessages.length > 0 && !hasIntermediateAssistant) {
+              sessionMode = "delta";
+              activeConversation = savedConversation;
+              hasTools = hasRequestedTools;
+              if (hasTools && savedConversation.toolNonce) {
+                setToolNonce(normalizedBody.tools, savedConversation.toolNonce);
+              }
+              activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+              turnAttachments = extractAttachmentsFromMessages(deltaMessages);
+
+              const nextTurnIndex = (savedConversation.turnIndex || 0) + 1;
+              const goalAnchor =
+                nextTurnIndex > 0 && nextTurnIndex % PERIODIC_ANCHOR_INTERVAL === 0
+                  ? extractSessionGoalSummary(messages, 160)
+                  : "";
+
+              let effectiveDelta = deltaMessages;
+              const rawDeltaText = deltaMessages
+                .map((m) => extractMessageText(m?.content))
+                .join("")
+                .trim();
+              if (!rawDeltaText && turnAttachments.length > 0 && deltaMessages[0]?.role === "user") {
+                effectiveDelta = [
+                  {
+                    ...deltaMessages[0],
+                    content: buildDefaultAttachmentPrompt(turnAttachments),
+                  },
+                  ...deltaMessages.slice(1),
+                ];
+              }
+              prompt = buildGeminiDeltaPrompt(effectiveDelta, {
+                hasTools,
+                toolNonce: activeToolNonce,
+                requestedTools,
+                goalAnchor,
+              });
+            }
+          }
+        }
+
+        if (sessionMode === "full") {
+          activeConversation = null;
+          if (forceFull && hasRequestedTools) {
+            setToolNonce(normalizedBody.tools, Math.random().toString(36).slice(2, 10));
+          }
+          const handoffMessages = multiTurn ? compactHandoffMessages(messages).messages : messages;
+          const taskAnchor = multiTurn ? buildActiveTaskAnchor(messages) : "";
+          const prepared = prepareToolMessages(normalizedBody, handoffMessages);
+          hasTools = prepared.hasTools;
+          requestedTools = prepared.requestedTools;
+          activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+          turnAttachments = extractAttachmentsFromMessages(messages).slice(
+            -MAX_HANDOFF_ATTACHMENTS
           );
-          return {
-            response: errorResponse(
-              400,
-              {
-                message: describeModeSelectionFailure("Extended Thinking", thinkingSelection.reason),
-                type: "invalid_request_error",
-                code: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
-              }
-            ),
-            url: GEMINI_URL,
-            headers: {},
-            transformedBody: body,
-          };
+          prompt = hasTools
+            ? buildGeminiToolPrompt(prepared.effectiveMessages, {
+                toolNonce: activeToolNonce,
+                taskAnchor,
+              })
+            : buildGeminiPrompt(handoffMessages, { taskAnchor });
         }
-      }
 
-      // Type and send message
-      const inputEl = await waitForGeminiComposer(page, readQuota);
-      await inputEl.click();
-      // insertText() dispatches a DOM `input` event atomically instead of a
-      // per-character keydown/keypress/keyup sequence — an embedded `\n` in
-      // `prompt` no longer fires the composer's Enter-submits-the-message
-      // handler before this function's own explicit Enter below. It also
-      // removes the fixed 10ms/char typing cost that made long prompts race
-      // the 30s response-wait timeout.
-      await page.keyboard.insertText(prompt);
-      await page.waitForTimeout(300);
-      await page.keyboard.press("Enter");
+        if (!prompt && turnAttachments.length > 0) {
+          prompt = buildDefaultAttachmentPrompt(turnAttachments);
+        }
 
-      // Reply capture is DOM-based (see ./gemini-web/domCapture.js): the
-      // current client streams over batchexecute rpcids that Google rotates,
-      // and those bodies can't be re-read via CDP once the stream completes.
-      const baseReply = await readReplyState(page);
+        const uploads =
+          turnAttachments.length > 0
+            ? await uploadGeminiAttachments(turnAttachments, {
+                pushId: state.pushId,
+                cookieHeader: serializeCookieMap(state.cookieMap),
+                proxyOptions,
+                signal,
+              })
+            : null;
 
-      if (hasTools) {
-        const responseText = await waitForGeminiReply({
-          page,
-          baseCount: baseReply.count,
-          baseText: baseReply.lastText,
+        const turnGenerator = runGeminiWebChatTurn({
+          state,
+          refreshMetadataFn,
+          prompt,
+          model: resolvedModel,
+          conversation: activeConversation,
+          language: requestBody.language || "en",
+          uploads,
+          thinkingLevelId,
+          expandedThinking,
+          authUser,
+          proxyOptions,
           signal,
+          softRetries: requestBody.soft_retries ?? 1,
+          maxAuthRetries: requestBody.max_retries ?? 1,
+          turnSettleMs: requestBody._turnSettleMs,
+          handshakeDelayMs: requestBody._handshakeDelayMs,
+          pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
+          streamTimeoutMs: requestBody._streamTimeoutMs,
+          quietAfterContentMs: requestBody._quietAfterContentMs,
         });
+
+        return {
+          sessionMode,
+          activeConversation,
+          prompt,
+          attachments: turnAttachments,
+          hasTools,
+          requestedTools,
+          activeToolNonce,
+          turnGenerator,
+        };
+      };
+
+      let plan = await prepareTurnExecution(false);
+      let iterator = plan.turnGenerator[Symbol.asyncIterator]();
+      let firstStep;
+      try {
+        firstStep = await iterator.next();
+      } catch (turnErr) {
+        if (
+          plan.sessionMode === "delta" &&
+          isRecoverableDeltaSessionError(turnErr) &&
+          !signal?.aborted
+        ) {
+          if (typeof iterator.return === "function") {
+            await iterator.return().catch(() => {});
+          }
+          clearConnectionConversationState(sessionKey, connectionId, requestBody);
+          plan = await prepareTurnExecution(true);
+          iterator = plan.turnGenerator[Symbol.asyncIterator]();
+          firstStep = await iterator.next();
+        } else {
+          throw turnErr;
+        }
+      }
+
+      const {
+        sessionMode,
+        activeConversation,
+        prompt,
+        attachments: activeAttachments,
+        hasTools,
+        requestedTools,
+        activeToolNonce,
+      } = plan;
+
+      const sanitizeGeminiHeader = (val) =>
+        String(val || "")
+          .replace(/[\r\n]+/g, " ")
+          .trim()
+          .slice(0, 120);
+
+      const buildGeminiDiagnosticHeaders = (answeredModelName = null, cidVal = null) => {
+        const hdrs = {
+          "x-9router-gemini-model-id": sanitizeGeminiHeader(clientModelId),
+          "x-9router-gemini-thinking-level": sanitizeGeminiHeader(thinkingLevelLabel),
+          "x-9router-gemini-session-mode": sanitizeGeminiHeader(sessionMode),
+        };
+        const cleanAnswered = sanitizeGeminiHeader(answeredModelName);
+        if (cleanAnswered) {
+          hdrs["x-9router-gemini-answered-model"] = cleanAnswered;
+        }
+        const cleanCid = sanitizeGeminiHeader(cidVal || activeConversation?.cid).slice(0, 20);
+        if (cleanCid) {
+          hdrs["x-9router-gemini-cid"] = cleanCid;
+        }
+        return hdrs;
+      };
+
+      const safeTransformedBody = {
+        model: requestedModelId,
+        resolvedModel,
+        clientModelId,
+        thinkingLevelId,
+        thinkingLevelLabel,
+        sessionMode,
+        hasConversation: Boolean(activeConversation),
+        imageCount: activeAttachments.length,
+        attachmentCount: activeAttachments.length,
+        hasTools,
+      };
+
+      const persistIds = (ids) => {
+        if (!ids?.cid) return;
+        saveConversationState(sessionKey, {
+          connectionId,
+          cid: ids.cid,
+          rid: ids.rid || "",
+          rcid: ids.rcid || "",
+          model: requestedModelId,
+          turnIndex: (activeConversation?.turnIndex || 0) + 1,
+          sentNonSystemCount: nonSystemMessages.length,
+          sentNonSystemHash: computeMessagesFingerprint(nonSystemMessages),
+          sentSkeletonHash: computeConversationSkeletonFingerprint(nonSystemMessages),
+          systemHash,
+          toolsHash,
+          toolNonce: activeToolNonce || null,
+          answeredModelId: ids.answered_model_id || null,
+          answeredModelName: ids.answered_model_name || null,
+          fallbackBody: requestBody,
+        });
+      };
+
+      // Tool emulation mode buffers the full reply and parses `<tool>{...}</tool>` blocks.
+      if (hasTools) {
+        let fullText = "";
+        let fullReasoning = "";
+        let answeredModelName = null;
+        let finalCid = activeConversation?.cid || null;
+        let finalIds = null;
+        const consumeToolEvent = (event) => {
+          if (!event) return;
+          if (event.answeredModelName && !answeredModelName) {
+            answeredModelName = event.answeredModelName;
+          }
+          if (event.cid && !finalCid) {
+            finalCid = event.cid;
+          }
+          if (event.type === "reasoning" && event.delta) {
+            fullReasoning += event.delta;
+          } else if (event.type === "text" && event.delta) {
+            fullText += event.delta;
+          } else if (event.type === "ids") {
+            finalIds = event.ids;
+            if (event.ids?.answered_model_name) {
+              answeredModelName = event.ids.answered_model_name;
+            }
+            if (event.ids?.cid) {
+              finalCid = event.ids.cid;
+            }
+            persistIds(event.ids);
+          }
+        };
+
+        try {
+          if (!firstStep.done) {
+            consumeToolEvent(firstStep.value);
+            while (true) {
+              const next = await iterator.next();
+              if (next.done) break;
+              consumeToolEvent(next.value);
+            }
+          }
+        } finally {
+          if (typeof iterator.return === "function") {
+            await iterator.return().catch(() => {});
+          }
+        }
+
+        // 1x Auto-Repair when the model attempted a `<tool>` invocation with broken/truncated JSON
+        let toolRepaired = false;
+        if (
+          requestBody.tool_repair !== false &&
+          hasMalformedToolBlock(fullText, requestedTools) &&
+          finalIds?.cid &&
+          finalIds?.rid &&
+          finalIds?.rcid &&
+          !signal?.aborted
+        ) {
+          try {
+            const nonceClause = activeToolNonce ? `, "_nonce": "${activeToolNonce}"` : "";
+            const repairPrompt = `Your previous <tool> block had invalid or truncated JSON and could not be parsed. Re-emit ONLY the valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) with valid JSON syntax and nothing else.`;
+            const repairStream = runGeminiWebChatTurn({
+              state,
+              refreshMetadataFn,
+              prompt: repairPrompt,
+              model: resolvedModel,
+              conversation: finalIds,
+              language: requestBody.language || "en",
+              uploads: null,
+              thinkingLevelId,
+              expandedThinking,
+              authUser,
+              proxyOptions,
+              signal,
+              softRetries: 0,
+              maxAuthRetries: 0,
+              turnSettleMs: requestBody._turnSettleMs,
+              handshakeDelayMs: requestBody._handshakeDelayMs,
+              pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
+              streamTimeoutMs: requestBody._streamTimeoutMs,
+              quietAfterContentMs: requestBody._quietAfterContentMs,
+            });
+
+            let repairedText = "";
+            let repairedReasoning = "";
+            let repairedIds = null;
+            let repairedAnsweredModel = null;
+            for await (const repEvent of repairStream) {
+              if (!repEvent) continue;
+              if (repEvent.answeredModelName && !repairedAnsweredModel) {
+                repairedAnsweredModel = repEvent.answeredModelName;
+              }
+              if (repEvent.type === "reasoning" && repEvent.delta) {
+                repairedReasoning += repEvent.delta;
+              } else if (repEvent.type === "text" && repEvent.delta) {
+                repairedText += repEvent.delta;
+              } else if (repEvent.type === "ids") {
+                repairedIds = repEvent.ids;
+                if (repEvent.ids?.answered_model_name) {
+                  repairedAnsweredModel = repEvent.ids.answered_model_name;
+                }
+              }
+            }
+
+            const parsedRepair = parseToolCallsFromText(repairedText, "probe", requestedTools);
+            if (Array.isArray(parsedRepair.toolCalls) && parsedRepair.toolCalls.length > 0) {
+              fullText = repairedText;
+              if (repairedReasoning) {
+                fullReasoning = fullReasoning
+                  ? `${fullReasoning}\n\n${repairedReasoning}`
+                  : repairedReasoning;
+              }
+              if (repairedAnsweredModel) {
+                answeredModelName = repairedAnsweredModel;
+              }
+              if (repairedIds?.cid) {
+                finalCid = repairedIds.cid;
+                persistIds(repairedIds);
+              }
+              toolRepaired = true;
+            }
+          } catch (repairErr) {
+            log?.warn?.(
+              "GEMINI-WEB",
+              `Tool JSON auto-repair skipped after error: ${repairErr?.message || repairErr}`
+            );
+          }
+        }
+
         const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);
         const toolResponse = await buildGeminiToolResponse(
-          responseText,
+          fullText,
           requestedTools,
           Boolean(stream),
-          modelId,
+          requestedModelId,
           cid,
-          created
+          created,
+          prompt,
+          fullReasoning
         );
-        return { response: toolResponse, url: GEMINI_URL, headers: {}, transformedBody: body };
+        const diagHeaders = buildGeminiDiagnosticHeaders(answeredModelName, finalCid);
+        for (const [k, v] of Object.entries(diagHeaders)) {
+          toolResponse.headers.set(k, v);
+        }
+        if (toolRepaired) {
+          toolResponse.headers.set("x-9router-gemini-tool-repaired", "1");
+        }
+        return {
+          response: toolResponse,
+          url: PROCESS_SESSION_URL,
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: safeTransformedBody,
+        };
       }
 
       if (stream) {
+        const earlyAnsweredModel =
+          firstStep?.value?.answeredModelName ||
+          firstStep?.value?.ids?.answered_model_name ||
+          null;
+        const earlyCid =
+          firstStep?.value?.cid ||
+          firstStep?.value?.ids?.cid ||
+          activeConversation?.cid ||
+          null;
+
+        const chunkId = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
+        const created = Math.floor(Date.now() / 1000);
         const encoder = new TextEncoder();
-        const streamPage = page;
-        const streamContext = context;
-        const streamBrowser = browser;
-        context = null; // ownership moves into the stream
-        browser = null;
+
         const readable = new ReadableStream(
           {
             async start(controller) {
+              let streamedText = "";
+              let streamedReasoning = "";
+              const enqueueEvent = (event) => {
+                if (!event) return;
+                if (event.type === "reasoning" && event.delta) {
+                  streamedReasoning += event.delta;
+                  controller.enqueue(
+                    encoder.encode(
+                      `data: ${JSON.stringify(
+                        formatStreamChunk(
+                          null,
+                          requestedModelId,
+                          null,
+                          event.delta,
+                          chunkId,
+                          created
+                        )
+                      )}\n\n`
+                    )
+                  );
+                } else if (event.type === "text" && event.delta) {
+                  streamedText += event.delta;
+                  controller.enqueue(
+                    encoder.encode(
+                      `data: ${JSON.stringify(
+                        formatStreamChunk(
+                          event.delta,
+                          requestedModelId,
+                          null,
+                          null,
+                          chunkId,
+                          created
+                        )
+                      )}\n\n`
+                    )
+                  );
+                } else if (event.type === "ids") {
+                  persistIds(event.ids);
+                }
+              };
+
               try {
-                await waitForGeminiReply({
-                  page: streamPage,
-                  baseCount: baseReply.count,
-                  baseText: baseReply.lastText,
-                  signal,
-                  onDelta: (delta) => {
-                    controller.enqueue(
-                      encoder.encode(`data: ${JSON.stringify(formatStreamChunk(delta, modelId))}\n\n`)
-                    );
-                  },
-                });
+                if (!firstStep.done) {
+                  enqueueEvent(firstStep.value);
+                  while (true) {
+                    const next = await iterator.next();
+                    if (next.done) break;
+                    enqueueEvent(next.value);
+                  }
+                }
+                const streamUsage = estimateGeminiWebTokens(
+                  prompt,
+                  streamedText,
+                  streamedReasoning
+                );
                 controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify(formatStreamChunk("", modelId, "stop"))}\n\n`)
+                  encoder.encode(
+                    `data: ${JSON.stringify(
+                      formatStreamChunk(
+                        "",
+                        requestedModelId,
+                        "stop",
+                        null,
+                        chunkId,
+                        created,
+                        streamUsage
+                      )
+                    )}\n\n`
+                  )
                 );
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
-              } catch (error) {
+              } catch (streamErr) {
+                log?.warn?.("GEMINI-WEB", `Stream interrupted: ${streamErr?.message || streamErr}`);
                 controller.enqueue(
                   encoder.encode(
-                    `data: ${JSON.stringify({ error: { message: error.message || "gemini-web stream failed" } })}\n\n`
+                    `data: ${JSON.stringify({
+                      error: { message: streamErr?.message || "gemini-web stream failed" },
+                    })}\n\n`
                   )
                 );
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
               } finally {
-                await streamPage.close().catch(() => {});
-                await streamContext.close().catch(() => {});
-                const { releaseGeminiBrowser } = await import("./gemini-web/browserLease.js");
-                await releaseGeminiBrowser(streamBrowser);
+                if (typeof iterator.return === "function") {
+                  await iterator.return().catch(() => {});
+                }
+              }
+            },
+            async cancel() {
+              if (typeof iterator.return === "function") {
+                await iterator.return().catch(() => {});
               }
             },
           },
           { highWaterMark: 16384 }
         );
+
         return {
           response: new Response(readable, {
             status: 200,
-            headers: { ...SSE_HEADERS_NO_BUFFER },
+            headers: {
+              ...SSE_HEADERS_NO_BUFFER,
+              ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid),
+            },
           }),
-          url: GEMINI_URL,
-          headers: {},
-          transformedBody: body,
+          url: PROCESS_SESSION_URL,
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: safeTransformedBody,
         };
       }
 
-      const responseText = await waitForGeminiReply({
-        page,
-        baseCount: baseReply.count,
-        baseText: baseReply.lastText,
-        signal,
-      });
+      // Non-streaming JSON response
+      let fullText = "";
+      let fullReasoning = "";
+      let answeredModelName = null;
+      let finalCid = activeConversation?.cid || null;
+      const consumeJsonEvent = (event) => {
+        if (!event) return;
+        if (event.answeredModelName && !answeredModelName) {
+          answeredModelName = event.answeredModelName;
+        }
+        if (event.cid && !finalCid) {
+          finalCid = event.cid;
+        }
+        if (event.type === "reasoning" && event.delta) {
+          fullReasoning += event.delta;
+        } else if (event.type === "text" && event.delta) {
+          fullText += event.delta;
+        } else if (event.type === "ids") {
+          if (event.ids?.answered_model_name) {
+            answeredModelName = event.ids.answered_model_name;
+          }
+          if (event.ids?.cid) {
+            finalCid = event.ids.cid;
+          }
+          persistIds(event.ids);
+        }
+      };
+
+      try {
+        if (!firstStep.done) {
+          consumeJsonEvent(firstStep.value);
+          while (true) {
+            const next = await iterator.next();
+            if (next.done) break;
+            consumeJsonEvent(next.value);
+          }
+        }
+      } finally {
+        if (typeof iterator.return === "function") {
+          await iterator.return().catch(() => {});
+        }
+      }
+
+      const nonStreamUsage = estimateGeminiWebTokens(prompt, fullText, fullReasoning);
       return {
-        response: new Response(JSON.stringify(formatChatCompletion(responseText, modelId)), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
+        response: new Response(
+          JSON.stringify(
+            formatChatCompletion(fullText, requestedModelId, "stop", fullReasoning, nonStreamUsage)
+          ),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              ...buildGeminiDiagnosticHeaders(answeredModelName, finalCid),
+            },
+          }
+        ),
+        url: PROCESS_SESSION_URL,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: safeTransformedBody,
       };
     } catch (error) {
-      const rawMessage = error instanceof Error ? error.message : "Unknown error";
-      // A missing Playwright browser is a host/config problem, not a transient
-      // upstream fault. Surface an actionable error and tag it with the
-      // connection-cooldown hint so accountFallback skips the provider circuit
-      // breaker and applies a short, non-exponential cooldown instead of
-      // looping on a retryable 500.
-      if (isMissingBrowserExecutable(rawMessage)) {
-        return {
-          response: errorResponse(
-            503,
-            "Gemini Web needs a Chrome/Chromium binary. Install Google Chrome, set NINEROUTER_BROWSER_BIN " +
-              "or CHROME_PATH to an existing Chrome, or run `npx playwright-core install chromium`."
-          ),
-          url: GEMINI_URL,
-          headers: {},
-          transformedBody: body,
-        };
+      if (error?.name === "AbortError" || signal?.aborted) {
+        throw error;
       }
-      // Playwright selector/click timeout errors are terminal — they indicate
-      // the page DOM does not match expectations (e.g. Gemini changed their UI
-      // or the session is so expired it lands on a different page). Return 400
-      // so the account-fallback system does NOT retry this request as a
-      // transient 5xx.
-      if (
-        error instanceof Error &&
-        (error.name === "TimeoutError" ||
-          rawMessage.includes("waitForSelector") ||
-          rawMessage.includes("Timeout") ||
-          rawMessage.includes("actionability") ||
-          rawMessage.includes("interception"))
-      ) {
-        return {
-          response: errorResponse(400, rawMessage),
-          url: GEMINI_URL,
-          headers: {},
-          transformedBody: body,
-        };
+
+      const rawMessage = error instanceof Error ? error.message : String(error || "Unknown error");
+      const status =
+        error instanceof ChannelAuthError
+          ? 401
+          : Number.isInteger(error?.status) && error.status >= 400
+            ? error.status
+            : 502;
+      const extraHeaders = {};
+      if (error?.retryAfter) {
+        extraHeaders["Retry-After"] = String(error.retryAfter);
       }
+
       return {
-        response: errorResponse(500, rawMessage),
-        url: GEMINI_URL,
-        headers: {},
-        transformedBody: body,
+        response: errorResponse(status, rawMessage, extraHeaders),
+        url: PROCESS_SESSION_URL,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: requestedModelId },
       };
-    } finally {
-      if (abortBrowser) signal?.removeEventListener("abort", abortBrowser);
-      // Close this request's context. The Chromium process stays warm until it
-      // has been idle.
-      try {
-        await context?.close();
-      } catch {
-        /* ignore close errors */
-      }
-      if (browser) {
-        const { releaseGeminiBrowser } = await import("./gemini-web/browserLease.js");
-        await releaseGeminiBrowser(browser);
-      }
     }
   }
 
@@ -752,7 +1566,7 @@ export class GeminiWebExecutor extends BaseExecutor {
    *
    * @returns {Promise<Array<{ b64: string, mime: string, width?: number, height?: number }>>}
    */
-  async generateMedia({ prompt, n = 1, size, credentials, signal, log }) {
+  async generateMedia({ prompt, n = 1, size, credentials, signal }) {
     if (!prompt) throw new Error("prompt is required for image generation");
     const cookie = resolveGeminiWebCookie(credentials);
     if (!cookie) throw new Error("Missing Gemini cookies");

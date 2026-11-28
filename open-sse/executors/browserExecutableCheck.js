@@ -18,24 +18,51 @@ export function isMissingBrowserExecutable(message) {
 }
 
 /**
- * System Chrome path, or null to let Playwright use its own Chromium.
- * Reusing an installed Chrome avoids the ~360 MB `playwright-core install chromium`.
+ * System Chrome / Edge / Brave / Chromium path, or null to let Playwright use its own Chromium.
+ * Reusing an installed Chromium-based browser avoids the ~360 MB `playwright-core install chromium`
+ * and enables native CDP login without automation flags.
  */
-export function resolveSystemChromeExecutable() {
-  const env = process.env;
+export function resolveSystemChromeExecutable(env = process.env, checkExists = existsSync) {
   const candidates = [
     env.NINEROUTER_BROWSER_BIN,
     env.CHROME_PATH,
+    // macOS
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    // Linux
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
+    "/opt/google/chrome/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "/usr/bin/brave-browser",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/microsoft-edge-stable",
+    // Windows — Google Chrome
     ...(env.PROGRAMFILES ? [join(env.PROGRAMFILES, "Google", "Chrome", "Application", "chrome.exe")] : []),
     ...(env["PROGRAMFILES(X86)"] ? [join(env["PROGRAMFILES(X86)"], "Google", "Chrome", "Application", "chrome.exe")] : []),
     ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe")] : []),
+    // Windows — Chromium
+    ...(env.PROGRAMFILES ? [join(env.PROGRAMFILES, "Chromium", "Application", "chrome.exe")] : []),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "Chromium", "Application", "chrome.exe")] : []),
+    // Windows — Brave
+    ...(env.PROGRAMFILES ? [join(env.PROGRAMFILES, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")] : []),
+    ...(env["PROGRAMFILES(X86)"] ? [join(env["PROGRAMFILES(X86)"], "BraveSoftware", "Brave-Browser", "Application", "brave.exe")] : []),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")] : []),
+    // Windows — Microsoft Edge (pre-installed on Windows 10/11)
+    ...(env.PROGRAMFILES ? [join(env.PROGRAMFILES, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+    ...(env["PROGRAMFILES(X86)"] ? [join(env["PROGRAMFILES(X86)"], "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
   ];
-  return candidates.find((candidate) => Boolean(candidate?.trim() && existsSync(candidate.trim()))) || null;
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed && checkExists(trimmed)) {
+      return trimmed;
+    }
+  }
+  return null;
 }
 
 /**

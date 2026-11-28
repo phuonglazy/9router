@@ -113,10 +113,16 @@ export function createSSEStream(options = {}) {
     finalized = true;
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
+    const isGeminiWebProvider = (isPassthrough ? provider : state?.provider) === "gemini-web";
     let finalUsage = isPassthrough ? usage : state?.usage;
 
     if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
-      finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
+      finalUsage = estimateUsage(
+        body,
+        totalContentLength,
+        isPassthrough ? FORMATS.OPENAI : sourceFormat,
+        { skipContextBuffer: isGeminiWebProvider }
+      );
       if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
     }
 
@@ -280,13 +286,17 @@ export function createSSEStream(options = {}) {
 
               const isFinishChunk = parsed.choices?.[0]?.finish_reason;
               if (isFinishChunk && !hasValidUsage(parsed.usage)) {
-                const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
+                const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI, {
+                  skipContextBuffer: provider === "gemini-web",
+                });
                 parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
                 output = `data: ${JSON.stringify(parsed)}\n`;
                 usage = estimated;
                 injectedUsage = true;
               } else if (isFinishChunk && usage) {
-                const buffered = addBufferToUsage(usage);
+                const buffered = addBufferToUsage(
+                  provider === "gemini-web" ? { ...usage, skipContextBuffer: true } : usage
+                );
                 parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
                 output = `data: ${JSON.stringify(parsed)}\n`;
                 injectedUsage = true;
@@ -440,13 +450,18 @@ export function createSSEStream(options = {}) {
 
             // Inject estimated usage if finish chunk has no valid usage
             const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
+            const isGeminiWeb = (state?.provider || provider) === "gemini-web";
             if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
-              const estimated = estimateUsage(body, totalContentLength, sourceFormat);
-              item.usage = filterUsageForFormat(estimated, sourceFormat); // Filter + already has buffer
+              const estimated = estimateUsage(body, totalContentLength, sourceFormat, {
+                skipContextBuffer: isGeminiWeb,
+              });
+              item.usage = filterUsageForFormat(estimated, sourceFormat);
               state.usage = estimated;
             } else if (state.finishReason && isFinishChunk && state.usage) {
               // Add buffer and filter usage for client (but keep original in state.usage for logging)
-              const buffered = addBufferToUsage(state.usage);
+              const buffered = addBufferToUsage(
+                isGeminiWeb ? { ...state.usage, skipContextBuffer: true } : state.usage
+              );
               item.usage = filterUsageForFormat(buffered, sourceFormat);
             }
 

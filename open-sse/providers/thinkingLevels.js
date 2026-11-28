@@ -42,6 +42,12 @@ const CLAUDE_NO_XHIGH = ["none", "low", "medium", "high", "max"];
 const AG_CLAUDE_5_5_LEVELS = ["low", "medium", "high", "max"];
 // Model-name pattern overrides (glob, first match wins) — more precise than format default.
 const PATTERN_THINKING = [
+  // Gemini Web (`otAQ7b`) exposes 3 thinking levels: Low=1, Medium=4, High=2 (no xhigh/minimal).
+  // Suffixed public models pin their single level; bare models expose all 3.
+  { provider: "gemini-web", pattern: "*-low", levels: ["low"] },
+  { provider: "gemini-web", pattern: "*-medium", levels: ["medium"] },
+  { provider: "gemini-web", pattern: "*-high", levels: ["high"] },
+  { provider: "gemini-web", pattern: "*", levels: ["low", "medium", "high"] },
   // Gemini 4 Neon & Hydrogen support xhigh in addition to low/medium/high (no minimal/none).
   { pattern: "*gemini-4-neon*", levels: ["low", "medium", "high", "xhigh"] },
   { pattern: "*gemini-4-hydrogen*", levels: ["low", "medium", "high", "xhigh"] },

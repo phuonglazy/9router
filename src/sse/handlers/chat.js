@@ -22,6 +22,7 @@ import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+import { getPinnedConnectionId } from "open-sse/executors/gemini-web/sessionStore.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -127,7 +128,7 @@ export async function handleChat(request, clientRawRequest = null) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, sessionId);
         },
         log,
         comboName: modelStr,
@@ -143,7 +144,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, sessionId),
         adapterAdded
       ),
       log,
@@ -175,7 +176,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, sessionId),
         adapterAdded
       ),
       log,
@@ -184,13 +185,116 @@ export async function handleChat(request, clientRawRequest = null) {
     });
   }
 
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null, sessionId);
+}
+
+/**
+ * Extract explicit `x-connection-id` header from request or raw request wrapper.
+ */
+export function resolveExplicitConnectionId(request, clientRawRequest = null) {
+  const rawHeaderConnId =
+    request?.headers?.get?.("x-connection-id") ||
+    clientRawRequest?.headers?.["x-connection-id"] ||
+    clientRawRequest?.headers?.["X-Connection-Id"] ||
+    "";
+  return String(rawHeaderConnId).trim() || null;
+}
+
+function sanitizeDiagnosticHeaderValue(val) {
+  return String(val || "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+const GEMINI_DIAGNOSTIC_HEADER_PREFIX = "x-9router-gemini-";
+
+export function attachConnectionDiagnosticHeaders(response, credentials) {
+  if (!response) return response;
+  const connId = credentials?.connectionId
+    ? sanitizeDiagnosticHeaderValue(credentials.connectionId)
+    : "";
+  const connName = credentials?.connectionId
+    ? sanitizeDiagnosticHeaderValue(credentials.connectionName || credentials.connectionId)
+    : "";
+
+  const geminiEntries = [];
+  if (typeof response.headers?.forEach === "function") {
+    response.headers.forEach((value, name) => {
+      const key = String(name || "").toLowerCase();
+      if (key.startsWith(GEMINI_DIAGNOSTIC_HEADER_PREFIX)) {
+        const cleanVal = sanitizeDiagnosticHeaderValue(value);
+        if (cleanVal) geminiEntries.push([key, cleanVal]);
+      }
+    });
+  }
+
+  if (!connId && geminiEntries.length === 0) return response;
+
+  try {
+    if (response.headers && typeof response.headers.set === "function") {
+      if (connId) response.headers.set("x-9router-connection-id", connId);
+      if (connName) response.headers.set("x-9router-connection-name", connName);
+      for (const [key, val] of geminiEntries) {
+        response.headers.set(key, val);
+      }
+      return response;
+    }
+  } catch {
+    // Fallback to cloned Headers wrapper below when response.headers is immutable
+  }
+  try {
+    const headers = new Headers(response.headers);
+    if (connId) headers.set("x-9router-connection-id", connId);
+    if (connName) headers.set("x-9router-connection-name", connName);
+    for (const [key, val] of geminiEntries) {
+      headers.set(key, val);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch {
+    return response;
+  }
+}
+
+/**
+ * Guard deterministic connection pinning when `x-connection-id` is explicitly provided.
+ * Prevents silent fallback to a different account on failure or cooldown.
+ */
+export function checkExplicitConnectionPin(
+  explicitConnectionId,
+  credentials,
+  excludeConnectionIds,
+  { lastStatus = null, lastError = null, lastHeaders = null } = {}
+) {
+  if (!explicitConnectionId) return null;
+  if (excludeConnectionIds && excludeConnectionIds.size > 0) {
+    return errorResponse(
+      lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE,
+      lastError || `Pinned connection "${explicitConnectionId}" request failed`,
+      lastHeaders
+    );
+  }
+  if (
+    credentials &&
+    !credentials.allRateLimited &&
+    credentials.connectionId !== explicitConnectionId
+  ) {
+    return errorResponse(
+      HTTP_STATUS.SERVICE_UNAVAILABLE,
+      `Pinned connection "${explicitConnectionId}" is unavailable, inactive, or rate-limited`
+    );
+  }
+  return null;
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, sessionId = null) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -220,7 +324,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, sessionId);
           },
           log,
           comboName: modelStr,
@@ -232,13 +336,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
       const comboCfg = comboStrategies[modelStr] || {};
       const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
-      const nestedSessionId = nestedSession?.sessionId || null;
+      const nestedSessionId = sessionId || nestedSession?.sessionId || null;
       log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
       return handleComboChat({
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, nestedSessionId),
           adapterAdded
         ),
         log,
@@ -267,17 +371,47 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
-  // Extract userAgent from request
+  // Extract userAgent and optional explicit x-connection-id pin from request
   const userAgent = request?.headers?.get("user-agent") || "";
+  const explicitConnectionId = resolveExplicitConnectionId(request, clientRawRequest);
 
-  // Try with available accounts (fallback on errors)
+  // Try with available accounts (fallback on errors unless x-connection-id is explicitly pinned)
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  const geminiSessionIdentity =
+    provider === "gemini-web"
+      ? resolveSessionIdentity({ headers: clientRawRequest?.headers, body, scope: provider })
+      : null;
+  const explicitGeminiSessionId =
+    geminiSessionIdentity?.source === "client" ? geminiSessionIdentity.sessionId : null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    if (explicitConnectionId && excludeConnectionIds.size > 0) {
+      return checkExplicitConnectionPin(explicitConnectionId, null, excludeConnectionIds, {
+        lastStatus,
+        lastError,
+        lastHeaders,
+      });
+    }
+
+    const softPreferredConnectionId =
+      !explicitConnectionId && provider === "gemini-web"
+        ? getPinnedConnectionId(explicitGeminiSessionId, body)
+        : null;
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      ...(explicitConnectionId ? { preferredConnectionId: explicitConnectionId } : {}),
+      ...(softPreferredConnectionId ? { softPreferredConnectionId } : {}),
+    });
+
+    const pinMismatchResponse = checkExplicitConnectionPin(
+      explicitConnectionId,
+      credentials,
+      excludeConnectionIds
+    );
+    if (pinMismatchResponse) return pinMismatchResponse;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -358,7 +492,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      return attachConnectionDiagnosticHeaders(result.response, credentials);
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;

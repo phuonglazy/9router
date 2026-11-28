@@ -4,6 +4,7 @@ import {
   FREE_PROVIDERS,
   OAUTH_PROVIDERS,
   APIKEY_PROVIDERS,
+  WEB_COOKIE_PROVIDERS,
   OPENAI_COMPATIBLE_PREFIX,
   ANTHROPIC_COMPATIBLE_PREFIX,
 } from "@/shared/constants/providers";
@@ -23,6 +24,7 @@ function getAuthGroup(providerId, connection = null) {
   // Fallback to constants
   if (FREE_PROVIDERS[providerId]) return "free";
   if (OAUTH_PROVIDERS[providerId]) return "oauth";
+  if (WEB_COOKIE_PROVIDERS[providerId]) return "cookie";
   if (APIKEY_PROVIDERS[providerId]) return "apikey";
   if (
     typeof providerId === "string" &&
@@ -56,6 +58,8 @@ export async function POST(request) {
       connectionsToTest = allConnections.filter((c) => c.provider === providerId);
     } else if (mode === "oauth") {
       connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "oauth");
+    } else if (mode === "cookie") {
+      connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "cookie");
     } else if (mode === "free") {
       connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "free");
     } else if (mode === "apikey") {
@@ -66,7 +70,7 @@ export async function POST(request) {
       connectionsToTest = allConnections;
     } else {
       return NextResponse.json(
-        { error: "Invalid mode. Use: provider, oauth, free, apikey, compatible, all" },
+        { error: "Invalid mode. Use: provider, oauth, cookie, free, apikey, compatible, all" },
         { status: 400 }
       );
     }

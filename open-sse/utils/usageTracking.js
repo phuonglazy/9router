@@ -32,6 +32,9 @@ function getTimeString() {
  */
 export function addBufferToUsage(usage) {
   if (!usage || typeof usage !== "object") return usage;
+  if (usage.skipContextBuffer === true) {
+    return { ...usage };
+  }
 
   const result = { ...usage };
 
@@ -138,6 +141,12 @@ export function normalizeUsage(usage) {
   }
   if (usage?.completion_tokens_details && typeof usage.completion_tokens_details === "object") {
     normalized.completion_tokens_details = usage.completion_tokens_details;
+  }
+  if (usage?.estimated === true) {
+    normalized.estimated = true;
+  }
+  if (usage?.skipContextBuffer === true) {
+    normalized.skipContextBuffer = true;
   }
 
   if (Object.keys(normalized).length === 0) return null;
@@ -283,7 +292,9 @@ export function extractUsage(chunk) {
       cached_tokens: chunk.usage.prompt_tokens_details?.cached_tokens || chunk.usage.prompt_cache_hit_tokens,
       reasoning_tokens: chunk.usage.completion_tokens_details?.reasoning_tokens,
       prompt_tokens_details: chunk.usage.prompt_tokens_details,
-      completion_tokens_details: chunk.usage.completion_tokens_details
+      completion_tokens_details: chunk.usage.completion_tokens_details,
+      estimated: chunk.usage.estimated,
+      skipContextBuffer: chunk.usage.skipContextBuffer,
     });
   }
 
@@ -342,6 +353,8 @@ export function mergeUsage(prev, next) {
       } else {
         merged[k] = Math.max(typeof merged[k] === "number" ? merged[k] : 0, v);
       }
+    } else if (typeof v === "boolean") {
+      merged[k] = Boolean(merged[k] || v);
     } else if (v && typeof v === "object") {
       merged[k] = v; // nested details objects: take latest
     }
@@ -383,13 +396,15 @@ export function estimateOutputTokens(contentLength) {
  * @param {number} outputTokens - Output/completion tokens
  * @param {string} targetFormat - Target format from FORMATS
  */
-export function formatUsage(inputTokens, outputTokens, targetFormat) {
+export function formatUsage(inputTokens, outputTokens, targetFormat, options = {}) {
+  const skipContextBuffer = options?.skipContextBuffer === true;
   // Claude format uses input_tokens/output_tokens
   if (targetFormat === FORMATS.CLAUDE) {
     return addBufferToUsage({ 
       input_tokens: inputTokens, 
       output_tokens: outputTokens, 
-      estimated: true 
+      estimated: true,
+      ...(skipContextBuffer ? { skipContextBuffer: true } : {}),
     });
   }
 
@@ -398,7 +413,8 @@ export function formatUsage(inputTokens, outputTokens, targetFormat) {
     prompt_tokens: inputTokens,
     completion_tokens: outputTokens,
     total_tokens: inputTokens + outputTokens,
-    estimated: true
+    estimated: true,
+    ...(skipContextBuffer ? { skipContextBuffer: true } : {}),
   });
 }
 
@@ -407,12 +423,14 @@ export function formatUsage(inputTokens, outputTokens, targetFormat) {
  * @param {object} body - Request body for input token estimation
  * @param {number} contentLength - Content length for output token estimation
  * @param {string} targetFormat - Target format from FORMATS constant
+ * @param {object} options - Optional flags (e.g. `{ skipContextBuffer: true }`)
  */
-export function estimateUsage(body, contentLength, targetFormat = FORMATS.OPENAI) {
+export function estimateUsage(body, contentLength, targetFormat = FORMATS.OPENAI, options = {}) {
   return formatUsage(
     estimateInputTokens(body),
     estimateOutputTokens(contentLength),
-    targetFormat
+    targetFormat,
+    options
   );
 }
 

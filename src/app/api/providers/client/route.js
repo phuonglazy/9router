@@ -1,8 +1,45 @@
 import { NextResponse } from "next/server";
 import { getProviderConnections } from "@/lib/localDb";
 import { backfillCodexEmails } from "@/lib/oauth/providers";
-import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import REGISTRY from "open-sse/providers/registry/index.js";
+import {
+  USAGE_APIKEY_PROVIDERS,
+  USAGE_COOKIE_PROVIDERS,
+  USAGE_SUPPORTED_PROVIDERS,
+} from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+
+export const dynamic = "force-dynamic";
+
+function getSupportedUsageProviders() {
+  const list =
+    Array.isArray(USAGE_SUPPORTED_PROVIDERS) && USAGE_SUPPORTED_PROVIDERS.length > 0
+      ? USAGE_SUPPORTED_PROVIDERS
+      : Array.isArray(REGISTRY)
+        ? REGISTRY.filter((r) => r.features?.usage).map((r) => r.id)
+        : [];
+  return [...new Set([...list, "gemini-web"])];
+}
+
+function isUsageApikeyProvider(providerId) {
+  if (Array.isArray(USAGE_APIKEY_PROVIDERS)) {
+    return USAGE_APIKEY_PROVIDERS.includes(providerId);
+  }
+  return Array.isArray(REGISTRY) && REGISTRY.some((r) => r.id === providerId && Boolean(r.features?.usageApikey));
+}
+
+function isUsageCookieProvider(providerId) {
+  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.length > 0) {
+    return USAGE_COOKIE_PROVIDERS.includes(providerId);
+  }
+  if (
+    Array.isArray(REGISTRY) &&
+    REGISTRY.some((r) => r.id === providerId && Boolean(r.features?.usageCookie))
+  ) {
+    return true;
+  }
+  return providerId === "gemini-web";
+}
 
 const SAFE_FIELDS = [
   "id", "provider", "authType", "name", "email", "displayName",
@@ -18,7 +55,7 @@ const SAFE_PSD_FIELDS = [
   "connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
   "githubLogin", "githubName", "githubEmail", "githubUserId",
   "username", "firstName", "lastName", "authMethod", "authKind",
-  "profileArn",
+  "profileArn", "geminiTier", "detectedGeminiTier", "geminiTierUpdatedAt", "profile",
 ];
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -45,8 +82,15 @@ function sanitize(c) {
 }
 
 function isUsageEligible(connection) {
-  return USAGE_SUPPORTED_PROVIDERS.includes(connection.provider) && (
-    connection.authType === "oauth" || isLeaseConnection(connection) || USAGE_APIKEY_PROVIDERS.includes(connection.provider)
+  const supportedProviders = getSupportedUsageProviders();
+  const isCookieEligible =
+    (connection.authType === "cookie" || connection.authType === "apikey") &&
+    isUsageCookieProvider(connection.provider);
+  return supportedProviders.includes(connection.provider) && (
+    connection.authType === "oauth" ||
+    isCookieEligible ||
+    isLeaseConnection(connection) ||
+    isUsageApikeyProvider(connection.provider)
   );
 }
 
@@ -57,11 +101,12 @@ function parsePositiveInt(value, fallback) {
 
 function sortConnections(connections, sort) {
   const list = [...connections];
+  const supportedProviders = getSupportedUsageProviders();
 
   if (sort === "provider") {
     return list.sort((a, b) => {
-      const orderA = USAGE_SUPPORTED_PROVIDERS.indexOf(a.provider);
-      const orderB = USAGE_SUPPORTED_PROVIDERS.indexOf(b.provider);
+      const orderA = supportedProviders.indexOf(a.provider);
+      const orderB = supportedProviders.indexOf(b.provider);
       if (orderA !== orderB) return orderA - orderB;
       return a.provider.localeCompare(b.provider);
     });
