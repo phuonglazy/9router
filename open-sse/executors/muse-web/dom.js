@@ -363,6 +363,31 @@ export const CLICK_SEND = `(() => {
 
 export const INPUT_EMPTY = `!(document.querySelector(${q(INPUT)}) || { value: '' }).value`;
 
+// Composer readiness for turn 2+: the page must be on the expected route, the
+// textarea empty, and no turn still generating (Send is replaced by Stop while a
+// reply streams, which silently blocks sendPrompt on warm-tab reuse).
+export function composerStateScript(expectedPath = "") {
+  return `(() => {
+  const ta = document.querySelector(${q(INPUT)});
+  const stop = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
+    if (!b || b.disabled) return false;
+    const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+    const txt = (b.innerText || '').trim();
+    return /^(stop|stop\\s+generating|stop\\s+response|dừng|停止|停止生成)$/i.test(label || txt);
+  });
+  return {
+    hasInput: !!ta,
+    value: ta ? ta.value : '',
+    generating: stop,
+    path: location.pathname,
+    href: location.href,
+    expectedPath: ${q(expectedPath)},
+  };
+})()`;
+}
+
+export const COMPOSER_STATE = composerStateScript("");
+
 export function attachFileScript(b64, mime, filename) {
   return `(() => {
   try {

@@ -49,6 +49,9 @@ import {
 } from "open-sse/executors/muse-web/sessionStore.js";
 import {
   acquireAccountLease,
+  COMPOSER_IDLE_TIMEOUT_MS,
+  isAccountBusy,
+  MuseWebLeaseTimeoutError,
   resetMuseTabPoolForTests,
   resolveMuseAccountKey,
 } from "open-sse/executors/muse-web/tabPool.js";
@@ -67,6 +70,20 @@ function createMockMuseBrowserHarness({
   requireMenuSuccessForDialog = false,
   enableMouseClick = false,
   flightPayloadText = null,
+  // Real Muse SPA reuses ONE assistant bubble node across turns: `agentCount` and
+  // `replyKeys` stay flat while only `userKey` / reply version / text advance.
+  reuseAgentBubble = false,
+  // Number of composer probes that still report "generating" (Stop button shown)
+  // before the tab settles, mimicking a warm tab that is still finishing turn N-1.
+  composerGeneratingPolls = 0,
+  // Leftover draft text a reused composer may still hold.
+  leftoverDraft = "",
+  // Report an empty reply stream (forces the "no first token" timeout path).
+  suppressReplies = false,
+  // Number of leading COMPOSER_STATE probes that throw (SPA mid-navigation).
+  composerStateThrows = 0,
+  // Called right after a successful send, e.g. to abort the client mid-turn.
+  onSend = null,
   contextCookies = [
     { name: "hatch_sess", value: "sess_tok_alpha" },
     { name: "hatch_native_auth_device", value: "dev_tok_alpha" },
@@ -82,12 +99,15 @@ function createMockMuseBrowserHarness({
   const attachedFiles = [];
   const pressedKeys = [];
   const mouseClicks = [];
+  const composerProbeLog = [];
 
   const createPage = () => {
     let closed = false;
     let currentUrl = "about:blank";
     let currentInput = "";
     let lastSubmittedPrompt = "";
+    let composerProbes = 0;
+    let draftInjected = false;
     const replies = [];
     const responseListeners = new Set();
 
@@ -157,13 +177,14 @@ function createMockMuseBrowserHarness({
         if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
           const m = /setter\.call\(ta,\s*("(?:\\.|[^"\\])*")\)/.exec(src);
           currentInput = m ? JSON.parse(m[1]) : "";
-          sentPrompts.push(currentInput);
+          if (currentInput) sentPrompts.push(currentInput);
           return { ok: true, len: currentInput.length };
         }
 
         if (src === dom.CLICK_SEND) {
           lastSubmittedPrompt = currentInput;
           currentInput = "";
+          if (suppressReplies) return "clicked";
           const nextReply = replyQueue.length > 0 ? replyQueue.shift() : "Default Muse reply";
           const resolvedReply =
             typeof nextReply === "function" ? nextReply(lastSubmittedPrompt) : String(nextReply);
@@ -171,11 +192,35 @@ function createMockMuseBrowserHarness({
           if (currentUrl === "https://muse.ai/thread/new") {
             currentUrl = `https://muse.ai/thread/${threadIdPrefix}_${threadCounter++}`;
           }
+          onSend?.({ page, sentPrompt: lastSubmittedPrompt, turn: replies.length });
           return "clicked";
         }
 
         if (src === dom.INPUT_EMPTY) {
           return currentInput === "";
+        }
+
+        if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+          composerProbes += 1;
+          const threw = composerProbes <= composerStateThrows;
+          composerProbeLog.push({ pageIndex: pages.length, probe: composerProbes, threw });
+          if (threw) {
+            // Transient failure while the SPA swaps routes (detached document).
+            throw new Error("Execution context was destroyed, most likely because of a navigation");
+          }
+          const generating = composerProbes <= composerGeneratingPolls;
+          if (!draftInjected && leftoverDraft) {
+            draftInjected = true;
+            currentInput = leftoverDraft;
+          }
+          return {
+            hasInput: true,
+            value: currentInput,
+            generating,
+            path: currentUrl,
+            href: currentUrl,
+            expectedPath: "",
+          };
         }
 
         if (src.includes("new DataTransfer()")) {
@@ -216,14 +261,25 @@ function createMockMuseBrowserHarness({
           const reqId = reqMatch ? JSON.parse(reqMatch[1]) : "";
           const lastReply = replies.length > 0 ? replies[replies.length - 1] : "";
           const userMatched = Boolean(reqId && lastSubmittedPrompt.includes(reqId));
+          // reuseAgentBubble: SPA re-renders the same assistant node, so the count
+          // stays 1, keys stay identical, and only text/version/userKey advance.
+          const bubbleCount = reuseAgentBubble ? (replies.length > 0 ? 1 : 0) : replies.length;
           return {
-            agentCount: replies.length,
+            agentCount: bubbleCount,
             userCount: replies.length,
             lastText: lastReply,
             userKey: replies.length > 0 ? `u${replies.length}` : "",
             replyAfterUser: replies.length > 0,
-            replyKeys: replies.map((_, idx) => `attr:msg_${idx + 1}`),
-            replyVersions: replies.map((r, idx) => `attr:msg_${idx + 1}:h:${r.length}`),
+            replyKeys: reuseAgentBubble
+              ? bubbleCount > 0
+                ? ["attr:msg_1"]
+                : []
+              : replies.map((_, idx) => `attr:msg_${idx + 1}`),
+            replyVersions: reuseAgentBubble
+              ? bubbleCount > 0
+                ? [`attr:msg_1:h:${lastReply.length}`]
+                : []
+              : replies.map((r, idx) => `attr:msg_${idx + 1}:h:${r.length}`),
             localUserFound: userMatched,
             localReplyBound: Boolean(userMatched && lastReply),
             localReplyText: userMatched ? lastReply : "",
@@ -269,6 +325,7 @@ function createMockMuseBrowserHarness({
     attachedFiles,
     pressedKeys,
     mouseClicks,
+    composerProbeLog,
     getQuotaMenuCallCount: () => quotaMenuCallCount,
   };
 }
@@ -1267,6 +1324,282 @@ describe("Muse Web Full Integration (Chat, Tools, Multimodal, Delta-Sync, Quota 
         remainingPercentage: 100,
         unit: "tokens",
       });
+    });
+  });
+
+  describe("6. Warm-tab multi-turn (Keep session off/on) & lease resilience", () => {
+    const baseCreds = {
+      connectionId: "conn-muse-warm",
+      apiKey: "hatch_sess=sess_tok_warm; hatch_native_auth_device=dev_tok_warm",
+    };
+
+    const turnBody = (messages, extra = {}) => ({
+      messages,
+      _pollIntervalMs: 5,
+      _attachSettleMs: 0,
+      _threadUrlSettleMs: 0,
+      ...extra,
+    });
+
+    it(
+      "runs 3 consecutive full turns on the SAME warm tab for /thread/new while a stale draft " +
+        "and a still-generating composer are present (Keep session off)",
+      async () => {
+        const harness = createMockMuseBrowserHarness({
+          threadIdPrefix: "t_off",
+          replyQueue: ["OFF1", "OFF2", "OFF3"],
+          reuseAgentBubble: true,
+          composerGeneratingPolls: 2,
+          leftoverDraft: "STALE DRAFT from turn 0",
+        });
+        const executor = new MuseWebExecutor();
+
+        for (let i = 1; i <= 3; i += 1) {
+          const res = await executor.execute({
+            model: "muse-chat",
+            body: turnBody([{ role: "user", content: `Reply with exactly OFF${i}` }]),
+            stream: false,
+            credentials: baseCreds,
+            explicitSessionId: null,
+          });
+          expect(res.response.status).toBe(200);
+          expect(res.response.headers.get("x-9router-muse-session-mode")).toBe("full");
+          const json = await res.response.json();
+          expect(json.choices[0].message.content).toBe(`OFF${i}`);
+        }
+
+        // Warm tab reuse: one page for all three turns, one navigation per turn.
+        expect(harness.pages).toHaveLength(1);
+        expect(harness.gotoUrls).toEqual([
+          "https://muse.ai/thread/new",
+          "https://muse.ai/thread/new",
+          "https://muse.ai/thread/new",
+        ]);
+        expect(harness.sentPrompts).toHaveLength(3);
+        // The leftover draft must be cleared before typing, never prepended.
+        for (const prompt of harness.sentPrompts) {
+          expect(prompt).not.toContain("STALE DRAFT");
+          expect(prompt.trim()).toMatch(/^Reply with exactly OFF\d$/);
+        }
+        expect(isAccountBusy(resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey))).toBe(
+          false
+        );
+      },
+      30000
+    );
+
+    it(
+      "keeps polling the composer when COMPOSER_STATE throws during an SPA navigation, then sends " +
+        "cleanly without the leftover draft and without exceeding COMPOSER_IDLE_TIMEOUT_MS",
+      async () => {
+        const harness = createMockMuseBrowserHarness({
+          threadIdPrefix: "t_throwing",
+          replyQueue: ["NAV1", "NAV2"],
+          // The SPA detaches the document while swapping to the new thread route.
+          composerStateThrows: 3,
+          leftoverDraft: "STALE NAV DRAFT",
+        });
+        const executor = new MuseWebExecutor();
+
+        const startedAt = Date.now();
+        for (let i = 1; i <= 2; i += 1) {
+          const res = await executor.execute({
+            model: "muse-chat",
+            body: turnBody([{ role: "user", content: `Reply with exactly NAV${i}` }]),
+            stream: false,
+            credentials: baseCreds,
+            explicitSessionId: null,
+          });
+          expect(res.response.status).toBe(200);
+          const json = await res.response.json();
+          expect(json.choices[0].message.content).toBe(`NAV${i}`);
+        }
+        const elapsed = Date.now() - startedAt;
+
+        // Turn 1 must have retried through every throwing probe instead of bailing out
+        // on the first one, and it must stay well inside the idle-wait budget.
+        expect(harness.composerProbeLog.filter((p) => p.threw).length).toBeGreaterThanOrEqual(3);
+        expect(elapsed).toBeLessThan(COMPOSER_IDLE_TIMEOUT_MS);
+        expect(harness.sentPrompts).toHaveLength(2);
+        for (const prompt of harness.sentPrompts) {
+          expect(prompt).not.toContain("STALE NAV DRAFT");
+        }
+        expect(harness.gotoUrls).toEqual([
+          "https://muse.ai/thread/new",
+          "https://muse.ai/thread/new",
+        ]);
+        expect(harness.pages).toHaveLength(1);
+        expect(isAccountBusy(resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey))).toBe(
+          false
+        );
+      },
+      30000
+    );
+
+    it(
+      "runs 3 turns on the same threadUrl in delta mode with the assistant bubble node reused " +
+        "(Keep session on)",
+      async () => {
+        const harness = createMockMuseBrowserHarness({
+          threadIdPrefix: "t_on",
+          replyQueue: ["ON1", "ON2", "ON3"],
+          reuseAgentBubble: true,
+        });
+        const executor = new MuseWebExecutor();
+        const sessionId = "warm-delta-session";
+        const history = [];
+        const modes = [];
+
+        for (let i = 1; i <= 3; i += 1) {
+          history.push({ role: "user", content: `Turn ${i}: reply with exactly ON${i}` });
+          const res = await executor.execute({
+            model: "muse-chat",
+            body: turnBody([...history]),
+            stream: false,
+            credentials: baseCreds,
+            explicitSessionId: sessionId,
+          });
+          expect(res.response.status).toBe(200);
+          modes.push(res.response.headers.get("x-9router-muse-session-mode"));
+          const json = await res.response.json();
+          const reply = json.choices[0].message.content;
+          expect(reply).toBe(`ON${i}`);
+          history.push({ role: "assistant", content: reply });
+        }
+
+        expect(modes).toEqual(["full", "delta", "delta"]);
+        // Only turn 1 navigates; turns 2-3 stay on the saved threadUrl.
+        expect(harness.gotoUrls).toEqual(["https://muse.ai/thread/new"]);
+        expect(harness.pages).toHaveLength(1);
+        expect(harness.sentPrompts).toHaveLength(3);
+        expect(isAccountBusy(resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey))).toBe(
+          false
+        );
+      },
+      30000
+    );
+
+    it(
+      "does not wedge the account lease when the client aborts mid-turn, and the next two turns succeed",
+      async () => {
+        const accountKey = resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey);
+        const controller = new AbortController();
+        const harness = createMockMuseBrowserHarness({
+          threadIdPrefix: "t_abort",
+          replyQueue: ["ABORTED1", "AFTER1", "AFTER2"],
+          onSend: ({ turn }) => {
+            if (turn === 1) controller.abort(new DOMException("client gone", "AbortError"));
+          },
+        });
+        const executor = new MuseWebExecutor();
+
+        await expect(
+          executor.execute({
+            model: "muse-chat",
+            body: turnBody([{ role: "user", content: "Reply with exactly ABORTED1" }]),
+            stream: false,
+            credentials: baseCreds,
+            explicitSessionId: null,
+            signal: controller.signal,
+          })
+        ).rejects.toThrow(/client gone|aborted/i);
+
+        // The aborted turn must release the per-account lease.
+        expect(isAccountBusy(accountKey)).toBe(false);
+
+        for (const label of ["AFTER1", "AFTER2"]) {
+          const res = await executor.execute({
+            model: "muse-chat",
+            body: turnBody([{ role: "user", content: `Reply with exactly ${label}` }]),
+            stream: false,
+            credentials: baseCreds,
+            explicitSessionId: null,
+          });
+          expect(res.response.status).toBe(200);
+          const json = await res.response.json();
+          expect(json.choices[0].message.content).toBe(label);
+          expect(isAccountBusy(accountKey)).toBe(false);
+        }
+
+        // The aborted turn discards its tab, so the recovery turns open a fresh page
+        // and reuse it from then on.
+        expect(harness.pages.length).toBeGreaterThanOrEqual(2);
+        expect(harness.gotoUrls.filter((u) => u === "https://muse.ai/thread/new").length).toBeGreaterThanOrEqual(2);
+      },
+      30000
+    );
+
+    it(
+      "releases the lease after a first-token timeout so the following turn still answers",
+      async () => {
+        const accountKey = resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey);
+        const harness = createMockMuseBrowserHarness({
+          threadIdPrefix: "t_timeout",
+          replyQueue: ["", "RECOVERED"],
+        });
+        const executor = new MuseWebExecutor();
+
+        const timedOut = await executor.execute({
+          model: "muse-chat",
+          body: turnBody([{ role: "user", content: "Reply with exactly NEVER" }], {
+            _firstTokenTimeoutMs: 120,
+          }),
+          stream: false,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+        expect(timedOut.response.status).toBe(504);
+        expect(isAccountBusy(accountKey)).toBe(false);
+
+        const recovered = await executor.execute({
+          model: "muse-chat",
+          body: turnBody([{ role: "user", content: "Reply with exactly RECOVERED" }]),
+          stream: false,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+        expect(recovered.response.status).toBe(200);
+        const json = await recovered.response.json();
+        expect(json.choices[0].message.content).toBe("RECOVERED");
+        expect(isAccountBusy(accountKey)).toBe(false);
+        expect(harness.pages.length).toBeGreaterThanOrEqual(1);
+      },
+      30000
+    );
+
+    it("hands the lease to the next waiter and ignores a late double release", async () => {
+      const { ACCOUNT_LEASE_WAIT_TIMEOUT_MS } = await import(
+        "open-sse/executors/muse-web/tabPool.js"
+      );
+      const accountKey = `conn:lease-${Math.random().toString(16).slice(2)}`;
+
+      const releaseA = await acquireAccountLease(accountKey);
+      expect(isAccountBusy(accountKey)).toBe(true);
+
+      const pendingB = acquireAccountLease(accountKey);
+      releaseA();
+      expect(isAccountBusy(accountKey)).toBe(true); // B took over, not free yet
+
+      const releaseB = await pendingB;
+      expect(isAccountBusy(accountKey)).toBe(true);
+      releaseA(); // late, must not unlock B
+      expect(isAccountBusy(accountKey)).toBe(true);
+      releaseB();
+      releaseB(); // idempotent
+      expect(isAccountBusy(accountKey)).toBe(false);
+
+      // A waiter that never gets the lock surfaces a lease timeout, not an endless hang.
+      vi.useFakeTimers();
+      try {
+        const held = await acquireAccountLease(`${accountKey}-timeout`);
+        const waiting = acquireAccountLease(`${accountKey}-timeout`);
+        const assertion = expect(waiting).rejects.toBeInstanceOf(MuseWebLeaseTimeoutError);
+        await vi.advanceTimersByTimeAsync(ACCOUNT_LEASE_WAIT_TIMEOUT_MS + 10);
+        await assertion;
+        held();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

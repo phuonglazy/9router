@@ -68,6 +68,7 @@ import {
 import {
   acquireAccountLease,
   acquireMuseTab,
+  MuseWebLeaseTimeoutError,
   releaseMuseTab,
   resolveMuseAccountKey,
 } from "./muse-web/tabPool.js";
@@ -176,6 +177,7 @@ export function resolveMuseCookie(credentials) {
 function statusForError(error) {
   if (error instanceof MuseWebAuthError) return 401;
   if (error instanceof MuseWebQuotaError) return 429;
+  if (error instanceof MuseWebLeaseTimeoutError) return 503;
   if (error instanceof MuseWebTimeoutError) return 504;
   if (error instanceof MuseWebUpstreamError) return 502;
   if (error?.name === "AbortError" || /aborted/i.test(error?.message || "")) return 499;
@@ -258,6 +260,22 @@ async function denyApprovals(page) {
 }
 
 async function sendPrompt(page, prompt) {
+  // A reused warm tab can still be finishing the previous reply (Send replaced by
+  // Stop) or holding a leftover draft, both of which make the click a no-op.
+  const deadlineFill = Date.now() + 15000;
+  while (Date.now() < deadlineFill) {
+    const state = (await page.evaluate(dom.COMPOSER_STATE).catch(() => null)) || {};
+    // Unknown page shape: proceed with the plain fill/click path.
+    if (typeof state.hasInput !== "boolean") break;
+    if (state.hasInput && !state.generating) {
+      if (typeof state.value === "string" && state.value.trim()) {
+        await page.evaluate(dom.fillInputScript("")).catch(() => null);
+      }
+      break;
+    }
+    await sleep(150);
+  }
+
   const res = await page.evaluate(dom.fillInputScript(prompt));
   if (!res?.ok) throw new MuseWebUpstreamError(`cannot fill muse.ai chat input: ${res?.err}`);
   const deadline = Date.now() + 5000;
@@ -461,6 +479,7 @@ async function pollChat({
       ? base.replyVersions[base.replyVersions.length - 1]
       : "";
   const baseErrorKey = base.errorKey || "";
+  const baseUserKey = base.userKey || "";
 
   const started = Date.now();
   let emitted = "";
@@ -518,12 +537,21 @@ async function pollChat({
           : "";
       const hasNewKey = Boolean(lastKey) && !baseKeys.has(lastKey);
       const countIncreased = (st.agentCount || 0) > baseCount;
+      // Muse's SPA reuses the SAME assistant bubble node for the next turn, so a
+      // brand-new DOM node is not guaranteed. A changed last-user bubble key means
+      // the reply shown last belongs to the turn we just sent.
+      const userAdvanced = Boolean(st.userKey) && st.userKey !== baseUserKey;
       const versionAdvanced =
         Boolean(lastVersion) &&
         lastVersion !== baseLastVersion &&
-        Boolean(st.replyAfterUser || baseCount === 0);
+        Boolean(st.replyAfterUser || baseCount === 0 || userAdvanced);
 
-      if (countIncreased || hasNewKey || (versionAdvanced && (st.lastText || "") !== baseText)) {
+      if (
+        countIncreased ||
+        hasNewKey ||
+        (userAdvanced && (st.lastText || "") !== baseText) ||
+        (versionAdvanced && (st.lastText || "") !== baseText)
+      ) {
         isNew = Boolean(st.lastText);
         text = st.lastText || "";
       }

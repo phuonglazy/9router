@@ -27,6 +27,22 @@ import {
 export const WARM_TAB_IDLE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const WARM_SESSION_RENEW_INTERVAL_MS = 4 * 60 * 1000; // 4 minutes
 const DEFAULT_NAV_TIMEOUT_MS = 45000;
+// A turn may legitimately wait for the previous turn on the same account, but never
+// forever: the longest upstream turn is `CHAT_TIMEOUT_MS` (5 min) in muse-web.js.
+export const ACCOUNT_LEASE_WAIT_TIMEOUT_MS = 6 * 60 * 1000;
+// Hard cap on how long a single lease may be held. Past this the holder is
+// considered leaked (aborted client whose stream never cancelled, crashed turn),
+// so the lock is reclaimed instead of wedging the account for every later turn.
+export const ACCOUNT_LEASE_STALE_MS = 10 * 60 * 1000;
+// Bound page.close() so a wedged renderer cannot pin a lease.
+const CLOSE_PAGE_TIMEOUT_MS = 10000;
+// How long a reused warm tab may spend waiting for its own composer to settle.
+export const COMPOSER_IDLE_TIMEOUT_MS = 30000;
+const sleepQuietly = (ms) =>
+  new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 
 export class MuseWebSavedThreadUnavailableError extends Error {
   constructor(message) {
@@ -35,7 +51,15 @@ export class MuseWebSavedThreadUnavailableError extends Error {
   }
 }
 
-// accountKey -> { locked: boolean, waiters: Array<{ resolve, reject, onAbort, signal }> }
+/** The previous turn on this account never released its lease (leaked or hung). */
+export class MuseWebLeaseTimeoutError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "MuseWebLeaseTimeoutError";
+  }
+}
+
+// accountKey -> { locked: boolean, token: symbol, acquiredAt: number, waiters: Array<{ resolve, reject, onAbort, timer, signal }> }
 const accountLocks = new Map();
 // accountKey -> { page, poolKey, lastCookieHeader, lastSessionRenewedAt, rateLimited, detachListeners, idleTimer }
 const warmTabs = new Map();
@@ -58,64 +82,109 @@ export function isAccountBusy(accountKey) {
   return Boolean(entry?.locked);
 }
 
+function rejectWithAbortReason(signal) {
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Request aborted", "AbortError");
+}
+
 /**
  * Acquire an exclusive per-account lease (concurrency = 1 per account).
  * Returns an async-safe `release()` function.
+ *
+ * `release()` is idempotent and hands the lock straight to the next waiter, so a
+ * plain `finally { release() }` can never leak the account. A lease held past
+ * `ACCOUNT_LEASE_STALE_MS` is treated as leaked and reclaimed on the next acquire.
  */
 export function acquireAccountLease(accountKey, signal) {
   const key = String(accountKey || "default");
   if (signal?.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error
-        ? signal.reason
-        : new DOMException("Request aborted", "AbortError")
-    );
+    return Promise.reject(rejectWithAbortReason(signal));
   }
 
   let lock = accountLocks.get(key);
   if (!lock) {
-    lock = { locked: false, waiters: [] };
+    lock = { locked: false, token: null, acquiredAt: 0, waiters: [] };
     accountLocks.set(key, lock);
   }
-
-  let released = false;
-  const makeRelease = () => () => {
-    if (released) return;
-    released = true;
-    while (lock.waiters.length > 0) {
-      const next = lock.waiters.shift();
-      if (next.signal && next.onAbort) {
-        next.signal.removeEventListener("abort", next.onAbort);
-      }
-      if (next.signal?.aborted) continue;
-      next.resolve(makeRelease());
-      return;
-    }
+  if (lock.locked && Date.now() - (lock.acquiredAt || 0) > ACCOUNT_LEASE_STALE_MS) {
+    // Leaked lease (client vanished mid-stream). Reclaim instead of deadlocking.
     lock.locked = false;
-    if (lock.waiters.length === 0) {
-      accountLocks.delete(key);
-    }
+    lock.token = null;
+    lock.acquiredAt = 0;
+  }
+
+  const makeRelease = (token) => {
+    // Idempotency is per-lease-token, not per acquire() call: a lease handed to a
+    // waiter is created inside the previous holder's closure, so a single shared
+    // flag would make the new holder's release() a silent no-op and wedge the account.
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      // A stale reclaimer may have already replaced the lock owner; a late release
+      // from the old holder must not unlock the new one.
+      if (lock.token !== token) return;
+      lock.locked = false;
+      lock.token = null;
+      lock.acquiredAt = 0;
+      while (lock.waiters.length > 0) {
+        const next = lock.waiters.shift();
+        if (next.timer) clearTimeout(next.timer);
+        if (next.signal && next.onAbort) {
+          next.signal.removeEventListener("abort", next.onAbort);
+        }
+        if (next.signal?.aborted) continue;
+        const nextToken = Symbol("muse-lease");
+        lock.locked = true;
+        lock.token = nextToken;
+        lock.acquiredAt = Date.now();
+        next.resolve(makeRelease(nextToken));
+        return;
+      }
+      if (lock.waiters.length === 0) {
+        accountLocks.delete(key);
+      }
+    };
   };
 
   if (!lock.locked) {
+    const token = Symbol("muse-lease");
     lock.locked = true;
-    return Promise.resolve(makeRelease());
+    lock.token = token;
+    lock.acquiredAt = Date.now();
+    return Promise.resolve(makeRelease(token));
   }
 
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, reject, signal, onAbort: null };
+    const waiter = { resolve, reject, signal, onAbort: null, timer: null };
+    const cleanup = () => {
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+      const idx = lock.waiters.indexOf(waiter);
+      if (idx !== -1) lock.waiters.splice(idx, 1);
+      if (waiter.onAbort) {
+        waiter.signal?.removeEventListener?.("abort", waiter.onAbort);
+        waiter.onAbort = null;
+      }
+    };
     if (signal) {
       waiter.onAbort = () => {
-        const idx = lock.waiters.indexOf(waiter);
-        if (idx !== -1) lock.waiters.splice(idx, 1);
-        reject(
-          signal.reason instanceof Error
-            ? signal.reason
-            : new DOMException("Request aborted", "AbortError")
-        );
+        cleanup();
+        reject(rejectWithAbortReason(signal));
       };
       signal.addEventListener("abort", waiter.onAbort, { once: true });
     }
+    // Never wait forever for a lease: surface a timeout instead of a silent hang.
+    waiter.timer = setTimeout(() => {
+      cleanup();
+      reject(new MuseWebLeaseTimeoutError(
+        `muse.ai account is still busy after ${Math.round(ACCOUNT_LEASE_WAIT_TIMEOUT_MS / 1000)}s`
+      ));
+    }, ACCOUNT_LEASE_WAIT_TIMEOUT_MS);
+    waiter.timer.unref?.();
     lock.waiters.push(waiter);
   });
 }
@@ -179,8 +248,56 @@ async function closeTabQuietly(tab) {
   }
   tab.detachListeners?.();
   if (tab.page && !isPageClosed(tab.page)) {
-    await tab.page.close?.().catch(() => {});
+    // A wedged renderer must never pin the account lease behind page.close(),
+    // so the close is bounded and failures are swallowed.
+    const closing = Promise.resolve(tab.page.close?.()).catch(() => {});
+    await Promise.race([
+      closing,
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, CLOSE_PAGE_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
   }
+}
+
+/**
+ * Wait until the composer can actually accept a new prompt: input present, empty,
+ * and no turn still generating. Muse renders Stop in place of Send while a reply
+ * streams, and `sendPrompt` cannot click a missing Send — that is the silent
+ * "turn 2 never sends" failure on a reused warm tab.
+ */
+async function waitForComposerIdle(page, { timeoutMs = COMPOSER_IDLE_TIMEOUT_MS, signal, log } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return state;
+    try {
+      state = (await page.evaluate(dom.COMPOSER_STATE)) || {};
+    } catch {
+      state = null;
+    }
+    if (state === null) {
+      // Transient evaluate failure (the SPA is mid-navigation): keep polling until
+      // the deadline instead of returning early and skipping the idle wait entirely.
+      await sleepQuietly(150);
+      continue;
+    }
+    // Unknown page shape (no boolean hasInput): never block the turn.
+    if (typeof state.hasInput !== "boolean") return state;
+    if (state.hasInput === false) {
+      return state; // composer not mounted; waitForThreadReady already ran
+    } else if (state.generating) {
+      log?.debug?.("MUSE-WEB", "composer still generating; waiting before send");
+    } else if (typeof state.value === "string" && state.value.trim()) {
+      // Leftover draft from the previous turn would be prepended to our prompt.
+      await page.evaluate(dom.fillInputScript("")).catch(() => null);
+    } else {
+      return state;
+    }
+    await sleepQuietly(150);
+  }
+  return state;
 }
 
 async function syncCookiesFromContext(tab, onCookieRotated) {
@@ -266,6 +383,9 @@ export async function acquireMuseTab({
         if (alreadyOnTarget) {
           const state = (await warm.page.evaluate(dom.PAGE_STATE).catch(() => null)) || {};
           if (state.ready || allowAnyMusePage) {
+            if (!allowAnyMusePage) {
+              await waitForComposerIdle(warm.page, { signal, log });
+            }
             return { tab: warm, reusedWarmTab: true, navigated: false };
           }
         }
@@ -276,6 +396,11 @@ export async function acquireMuseTab({
         });
         if (typeof waitForReady === "function") {
           await waitForReady(warm.page);
+        }
+        if (!allowAnyMusePage) {
+          // SPA route swap keeps the previous document's textarea/hydration state for a
+          // moment; wait for the NEW composer to be idle before the caller types.
+          await waitForComposerIdle(warm.page, { signal, log });
         }
         if (wantedIsSavedThread) {
           const finalUrl = typeof warm.page.url === "function" ? warm.page.url() : "";
@@ -348,6 +473,9 @@ export async function acquireMuseTab({
     });
     if (typeof waitForReady === "function") {
       await waitForReady(page);
+    }
+    if (!allowAnyMusePage) {
+      await waitForComposerIdle(page, { signal, log });
     }
     if (wantedIsSavedThread) {
       const finalUrl = typeof page.url === "function" ? page.url() : "";
