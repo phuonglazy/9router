@@ -65,6 +65,7 @@ import {
   isMultiTurnBody,
   saveMuseConversationState,
 } from "./muse-web/sessionStore.js";
+import { ensureMuseCleanupSweeperStarted } from "./muse-web/sessionCleanup.js";
 import {
   acquireAccountLease,
   acquireMuseTab,
@@ -942,6 +943,22 @@ export class MuseWebExecutor extends BaseExecutor {
       }
     };
 
+    // Start the background thread-cleanup sweeper. It reuses the live cookie of
+    // the connection so no extra credential plumbing is needed, and it never
+    // touches threads that 9router did not create.
+    ensureMuseCleanupSweeperStarted({
+      resolveConnection: async (targetConnectionId) => {
+        if (targetConnectionId && targetConnectionId !== connectionId) return { missing: true };
+        if (!latestCookieHeader) return { missing: true };
+        try {
+          const { default: WebSocketCtor } = await import("ws");
+          return { cookieHeader: latestCookieHeader, WebSocketCtor };
+        } catch {
+          return { missing: true, reason: "ws_unavailable" };
+        }
+      },
+    });
+
     const nonSystemMessages = getNonSystemMessages(messages);
     const systemHash = computeSystemFingerprint(messages);
     const toolsHash = computeToolsFingerprint(normalizedBody.tools);
@@ -1225,6 +1242,7 @@ export class MuseWebExecutor extends BaseExecutor {
           connectionId,
           threadUrl: finalThreadUrl,
           turnIndex: (activeConversation?.turnIndex || 0) + 1,
+          isExplicitSession: hasExplicitSessionKey,
           sentNonSystemCount: nonSystemMessages.length,
           sentNonSystemHash: computeMessagesFingerprint(nonSystemMessages),
           sentSkeletonHash: computeConversationSkeletonFingerprint(nonSystemMessages),
