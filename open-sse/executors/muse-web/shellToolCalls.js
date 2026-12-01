@@ -16,6 +16,13 @@ import { parseToolCallsFromText } from "../../translator/webTools.js";
 
 const FENCE_RE = /```([a-zA-Z0-9+#._-]*)[ \t]*\r?\n([\s\S]*?)```/g;
 
+// Muse sometimes answers with the command wrapped in a single backtick span instead of a
+// fence ("Run local Windows:\n`Set-Content -Path ... -Value ...`"). Only spans that look
+// like an actual command are accepted, so prose like `I:\tmp` stays prose.
+const INLINE_CMD_RE = /`([^`\n]{12,2000})`/g;
+const COMMAND_LIKE_RE =
+  /^(?:Set-Content|Add-Content|Get-Content|New-Item|Remove-Item|Copy-Item|Move-Item|Get-ChildItem|Get-Item|Select-String|Set-Location|Push-Location|Get-Location|Out-File|Rename-Item|Test-Path|New-Object|Get-Process|Start-Process|Stop-Process|git|npm|npx|node|python|dotnet|docker|kubectl|cd|dir|ls|cat|echo|pwsh|powershell)\b/i;
+
 // Languages a model realistically labels a runnable command with. An empty info string
 // is included because Muse frequently emits a bare ``` fence for shell code (observed in
 // 10/10 successful runs) — callers only use this parser when the shell contract is active.
@@ -124,6 +131,23 @@ export function parseShellToolCalls(text, requestedTools, idSeed = "muw") {
     ranges.push({ start: match.index, end: match.index + match[0].length });
   }
 
+  if (toolCalls.length === 0) {
+    // Fall back to a single-backtick command span before giving up.
+    INLINE_CMD_RE.lastIndex = 0;
+    let span = null;
+    while ((span = INLINE_CMD_RE.exec(text)) !== null) {
+      const command = span[1].trim();
+      if (!COMMAND_LIKE_RE.test(command)) continue;
+      toolCalls.push({
+        id: `${idSeed}-${toolCalls.length}`,
+        type: "function",
+        function: { name: target.name, arguments: JSON.stringify({ [target.argName]: command }) },
+      });
+      ranges.push({ start: span.index, end: span.index + span[0].length });
+      break;
+    }
+  }
+
   if (toolCalls.length === 0) return { content: text, toolCalls: null };
   const rest = stripRanges(text, ranges);
   // A block can arrive wrapped in the old VM-substitution prose ("this VM Linux, run
@@ -155,7 +179,7 @@ export function hasUsableToolCall(text, requestedTools) {
 
 /** Muse's refusal/VM-substitution replies: it answers instead of emitting a command. */
 const MUSE_REFUSAL_RE =
-  /không truy cập được|không kết nối|không ghi được|không đọc được|không mở được|không tạo được|không sửa được|không chạy được|không thực hiện được|không liệt kê được|không tồn tại|không có ổ|không có drive|không phải opencode|không có windows powershell|đường dẫn windows|môi trường riêng biệt|vm linux|linux vm|no windows drive|upload|đính kèm file|tải file lên|tải thư mục lên|dán nội dung|workspace thay thế|unwritable|inaccessible|workspace only|device paired|thiết bị windows/i;
+  /không truy cập được|không kết nối|không ghi được|không đọc được|không mở được|không tạo được|không sửa được|không chạy được|không thực hiện được|không liệt kê được|không tồn tại|không có ổ|không có drive|không phải opencode|không có windows powershell|đường dẫn windows|môi trường riêng biệt|vm linux|linux vm|no windows drive|no windows terminal|environment linux|linux environment|not a windows|upload|đính kèm file|tải file lên|tải thư mục lên|dán nội dung|workspace thay thế|unwritable|inaccessible|workspace only|device paired|thiết bị windows|invalid path|path `[^`]*` (?:is )?invalid|no execution verified|command provided only/i;
 
 /** True when a tool-mode reply declined the action instead of producing a command. */
 export function looksLikeRefusedPlan(text, requestedTools) {

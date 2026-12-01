@@ -322,7 +322,12 @@ export function buildMuseToolPrompt(
 function wrapShellTask(userText, enabled) {
   const text = String(userText || "").trim();
   if (!enabled || !text) return text;
-  return `Nhiệm vụ shell: ${text} Trả về một lệnh PowerShell.`;
+  // The shared web-tools helper appends a "[Client protocol reminder: ... <tool> block
+  // protocol]" nudge to the last user message. That dialect is exactly what Muse refuses,
+  // and it lands between the task and the nudge, breaking the framing. Drop it here: this
+  // provider's contract is a shell block, which the system brief already states.
+  const clean = text.replace(/\n*\[Client protocol reminder:[\s\S]*?\]\s*$/i, "").trim() || text;
+  return `Nhiệm vụ shell: ${clean} Trả về một lệnh PowerShell.`;
 }
 
 /**
@@ -384,10 +389,13 @@ export function buildMuseDeltaPrompt(
           .join(", ")
       : "";
   const nonceClause = toolNonce ? `, "_nonce": "${toolNonce}"` : "";
+  const hasShellTool = Boolean(selectShellTool(requestedTools));
   const lastRole = deltaMessages[deltaMessages.length - 1]?.role;
 
   if (lastRole === "tool") {
-    const closing = `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded and do NOT use your cloud VM in place of client tools; perform the next step or give the final answer. If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> in plain text without code fences.`;
+    const closing = hasShellTool
+      ? "Continue the task using the tool results above. Perform the next step with one ```powershell block, or give the final answer."
+      : `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded and do NOT use your cloud VM in place of client tools; perform the next step or give the final answer. If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> in plain text without code fences.`;
     return appendRequestIdMarker(
       [bodyText, anchorBlock, closing].filter(Boolean).join("\n\n"),
       localRequestId
@@ -395,7 +403,12 @@ export function buildMuseDeltaPrompt(
   }
 
   if (!bodyText) return "";
-  const reminder = `[Client protocol reminder: client tools${toolNamesHint ? ` (${toolNamesHint})` : ""} remain active on the user's machine via plain-text <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> (do not use cloud VM tools as substitutes).]`;
+  // With a shell tool this provider speaks shell blocks; Muse refuses the shared `<tool>`
+  // dialect by name, so none of that reminder may reach the thread. Without one, the
+  // legacy native envelope stays in play and the nonce-carrying reminder is kept.
+  const reminder = hasShellTool
+    ? "Answer with exactly one ```powershell block holding the command."
+    : `[Client protocol reminder: client tools${toolNamesHint ? ` (${toolNamesHint})` : ""} remain active on the user's machine via plain-text <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> (do not use cloud VM tools as substitutes).]`;
   return appendRequestIdMarker(
     [bodyText, anchorBlock, reminder].filter(Boolean).join("\n\n"),
     localRequestId

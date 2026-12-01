@@ -87,6 +87,22 @@ describe("muse-web shell tool protocol", () => {
       expect(content).toBe("");
     });
 
+    it("accepts a single-backtick command span when no fence was used", () => {
+      const reply =
+        "Lệnh PowerShell cung cấp. Chạy local Windows:\n" +
+        '`Set-Content -Path "C:\\a.txt" -Value "hi"`';
+      const { toolCalls } = parseShellToolCalls(reply, tools, "muw");
+      expect(toolCalls).toHaveLength(1);
+      expect(JSON.parse(toolCalls[0].function.arguments).command).toBe(
+        'Set-Content -Path "C:\\a.txt" -Value "hi"'
+      );
+    });
+
+    it("does not mistake a padded path or identifier for a command", () => {
+      const reply = "Path `I:\\tmp\\x` is not accessible and `buildMuseToolPrompt` is a function.";
+      expect(parseShellToolCalls(reply, tools, "muw").toolCalls).toBeNull();
+    });
+
     it("emits one call per block for multi-step work", () => {
       const reply = "```powershell\nNew-Item -ItemType Directory -Force I:\\tmp\\x\n```\n```powershell\nSet-Content I:\\tmp\\x\\a.txt -Value abc\n```";
       const { toolCalls } = parseShellToolCalls(reply, tools, "muw");

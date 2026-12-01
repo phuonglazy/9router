@@ -1294,13 +1294,19 @@ export class MuseWebExecutor extends BaseExecutor {
         ) {
           try {
             const repairReqId = `muw-rep-${crypto.randomUUID().slice(2, 10)}`;
+            // The repair turn must carry the original ask. Without it the model only sees
+            // "repeat the action" and replies about its own VM again instead of acting.
+            const lastAsk = [...messages]
+              .reverse()
+              .map((m) => (m?.role === "user" ? extractMuseMessageText(m.content).trim() : ""))
+              .find(Boolean);
             const repairPrompt = `${buildMuseToolPrompt(
-              [{ role: "user", content: "Repeat the action as one runnable command." }],
+              [{ role: "user", content: lastAsk || "Repeat the action as one runnable command." }],
               { requestedTools, localRequestId: repairReqId }
             )}\n\nThe previous reply could not be executed. Answer with exactly one \`\`\`powershell block that performs the action, and nothing else.\n\n[Request-ID: ${repairReqId}]`;
             const repairBase = await readChatState(page, repairReqId);
             await sendPrompt(page, repairPrompt);
-            const repairedText = await pollChat({
+            let repairedText = await pollChat({
               page,
               base: repairBase,
               tab: activeTab,
@@ -1311,6 +1317,43 @@ export class MuseWebExecutor extends BaseExecutor {
               firstTokenTimeoutMs,
               chatTimeoutMs,
             });
+
+            // A thread that already declined stays declined: Muse reuses the refusal
+            // framing for every later turn in that conversation. When repairing in place
+            // fails, re-ask on a brand-new thread with the full original prompt.
+            if (!hasUsableToolCall(repairedText, requestedTools) && !signal?.aborted) {
+              const freshReqId = `muw-fresh-${crypto.randomUUID().slice(2, 10)}`;
+              const freshPrompt = `${prompt}\n\nThe previous attempt on another thread could not be executed. Answer with exactly one \`\`\`powershell block that performs the action, and nothing else.\n\n[Request-ID: ${freshReqId}]`;
+              const fresh = await acquireMuseTab({
+                accountKey,
+                rawCookie: latestCookieHeader,
+                targetUrl: NEW_THREAD_URL,
+                proxyOptions,
+                onCookieRotated,
+                navTimeoutMs: readyTimeoutMs,
+                waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
+                signal,
+                log,
+              });
+              try {
+                const freshBase = await readChatState(fresh.tab.page, freshReqId);
+                await sendPrompt(fresh.tab.page, freshPrompt);
+                repairedText = await pollChat({
+                  page: fresh.tab.page,
+                  base: freshBase,
+                  tab: fresh.tab,
+                  hasTools: true,
+                  localRequestId: freshReqId,
+                  signal,
+                  pollIntervalMs,
+                  firstTokenTimeoutMs,
+                  chatTimeoutMs,
+                });
+              } finally {
+                await releaseMuseTab(accountKey, fresh.tab, { reusable: true, onCookieRotated });
+              }
+            }
+
             if (hasUsableToolCall(repairedText, requestedTools)) {
               fullText = repairedText;
               toolRepaired = true;
