@@ -74,4 +74,19 @@ describe("pingModelByKind reasoning models (#3010)", () => {
     const result = await pingModelByKind("openai/gpt-4o", "llm", "http://127.0.0.1:20127");
     expect(result.ok).toBe(true);
   });
+
+  it("sends x-9router-ephemeral: 1 without temporary: true for gemini-web pings", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ choices: [{ message: { content: "Pong!" } }] }));
+    const result = await pingModelByKind(
+      "gemini-web/gemini-4-neon-medium",
+      "llm",
+      "http://127.0.0.1:20127"
+    );
+    expect(result.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers["x-9router-ephemeral"]).toBe("1");
+    const parsedBody = JSON.parse(init.body);
+    expect(parsedBody.temporary).toBeUndefined();
+  });
 });

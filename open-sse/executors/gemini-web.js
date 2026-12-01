@@ -934,22 +934,26 @@ export class GeminiWebExecutor extends BaseExecutor {
       if (historyCleanupMode !== "off") {
         ensureCleanupSweeperStarted();
       }
-      const explicitEphemeralFlag =
-        requestBody.temporary === true ||
-        credentials?.providerSpecificData?.temporaryRequested === true ||
+      const explicitEphemeralHeader =
         String(
           credentials?.rawHeaders?.["x-9router-ephemeral"] ??
             credentials?.providerSpecificData?.ephemeralHeader ??
             ""
         ).trim() === "1";
+      const explicitTemporaryRequested =
+        requestBody.temporary === true ||
+        credentials?.providerSpecificData?.temporaryRequested === true;
       const hasExplicitConversationObj = Boolean(requestBody.conversation);
-      const isEphemeralTurn =
+      const wantsTemporaryFlag =
         !hasExplicitConversationObj &&
-        (explicitEphemeralFlag ||
+        (explicitTemporaryRequested ||
           historyCleanupMode === "temporary" ||
           (historyCleanupMode === "auto" &&
             !hasExplicitSessionKey &&
             isLikelyAuxiliaryOneShot(messages, normalizedBody)));
+      const isEphemeralTurn =
+        !hasExplicitConversationObj && (explicitEphemeralHeader || wantsTemporaryFlag);
+      const explicitEphemeralFlag = explicitEphemeralHeader || explicitTemporaryRequested;
 
       const refreshMetadataFn = async () => {
         invalidateAccountMetadata(connectionId, cookie);
@@ -1147,7 +1151,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           prompt,
           model: resolvedModel,
           conversation: activeConversation,
-          temporary: isEphemeralTurn,
+          temporary: wantsTemporaryFlag,
           language: requestBody.language || "en",
           uploads,
           thinkingLevelId,
@@ -1160,6 +1164,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           turnSettleMs: requestBody._turnSettleMs,
           handshakeDelayMs: requestBody._handshakeDelayMs,
           pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
+          firstResponseTimeoutMs: requestBody._firstResponseTimeoutMs,
           streamTimeoutMs: requestBody._streamTimeoutMs,
           quietAfterContentMs: requestBody._quietAfterContentMs,
         });
@@ -1231,7 +1236,11 @@ export class GeminiWebExecutor extends BaseExecutor {
         };
         const resolvedEphemeral =
           ephemeralHeaderVal ||
-          (shouldCleanupAfterTurn ? "cleanup" : isEphemeralTurn ? "temporary" : null);
+          (shouldCleanupAfterTurn || (isEphemeralTurn && !wantsTemporaryFlag)
+            ? "cleanup"
+            : isEphemeralTurn
+              ? "temporary"
+              : null);
         if (resolvedEphemeral) {
           hdrs["x-9router-gemini-ephemeral"] = sanitizeGeminiHeader(resolvedEphemeral);
         }
@@ -1475,11 +1484,12 @@ export class GeminiWebExecutor extends BaseExecutor {
           firstStep?.value?.ids?.cid ||
           activeConversation?.cid ||
           null;
-        const earlyEphemeral = firstStep?.value?.shouldCleanupCid
-          ? "cleanup"
-          : isEphemeralTurn
-            ? "temporary"
-            : null;
+        const earlyEphemeral =
+          firstStep?.value?.shouldCleanupCid || (isEphemeralTurn && !wantsTemporaryFlag)
+            ? "cleanup"
+            : isEphemeralTurn
+              ? "temporary"
+              : null;
 
         const chunkId = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);

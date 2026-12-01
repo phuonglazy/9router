@@ -209,7 +209,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
 
   const providerId = resolveProviderId(String(model).split("/")[0]);
   const chatTimeoutMs =
-    providerId === "muse-web" ? 60000 : providerId === "gemini-web" ? 45000 : 15000;
+    providerId === "muse-web" || providerId === "gemini-web" ? 60000 : 15000;
 
   const reqHeaders =
     providerId === "gemini-web" ? { ...headers, "x-9router-ephemeral": "1" } : headers;
@@ -222,7 +222,6 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
     max_tokens: 1024,
     stream: false,
     messages: [{ role: "user", content: "hi" }],
-    ...(providerId === "gemini-web" ? { temporary: true } : {}),
   };
 
   let res;

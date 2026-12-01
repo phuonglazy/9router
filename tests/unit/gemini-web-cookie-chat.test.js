@@ -97,6 +97,7 @@ import {
   isTrustedGoogleUploadUrl,
   ModelModeRefusedError,
   runGeminiWebChatTurn,
+  runProcessSessionTurn,
   uploadGeminiAttachments,
   uploadGeminiImages,
 } from "../../open-sse/executors/gemini-web/webChannel.js";
@@ -272,6 +273,20 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(normalizeGeminiValidationCookie("__Secure-1PSID=valid_sid; SAPISID=sap")).toBe(
         "__Secure-1PSID=valid_sid; SAPISID=sap"
       );
+
+      // Regional .google.com.vn must not clobber SIDCC / *PSIDRTS already populated from .google.com
+      const protectedMap = parseGeminiCookieMap([
+        { name: "__Secure-1PSID", value: "psid_main", domain: ".google.com" },
+        { name: "SIDCC", value: "sidcc_main", domain: ".google.com" },
+        { name: "__Secure-1PSIDRTS", value: "rts1_main", domain: ".google.com" },
+        { name: "__Secure-3PSIDRTS", value: "rts3_main", domain: ".google.com" },
+        { name: "SIDCC", value: "sidcc_vn_bad", domain: ".google.com.vn" },
+        { name: "__Secure-1PSIDRTS", value: "rts1_vn_bad", domain: ".google.com.vn" },
+        { name: "__Secure-3PSIDRTS", value: "rts3_vn_bad", domain: ".google.com.vn" },
+      ]);
+      expect(protectedMap.get("SIDCC")).toBe("sidcc_main");
+      expect(protectedMap.get("__Secure-1PSIDRTS")).toBe("rts1_main");
+      expect(protectedMap.get("__Secure-3PSIDRTS")).toBe("rts3_main");
     });
   });
 
@@ -1007,6 +1022,219 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(state1.cookieMap.get("__Secure-1PSIDTS")).toBe("rotated_ts_A");
       expect(state2.cookieMap.get("__Secure-1PSIDTS")).toBe("old_ts_B");
       expect(persistedHeader).toContain("__Secure-1PSIDTS=rotated_ts_A");
+    });
+
+    it("rotates SIDCC, __Secure-1PSIDCC, and __Secure-3PSIDCC even when RotateCookies omits __Secure-1PSIDTS", async () => {
+      const state = getOrCreateAccountState(
+        "conn-sidcc",
+        "__Secure-1PSID=psid_s; SAPISID=sap_s; SIDCC=old_sidcc; __Secure-1PSIDCC=old_1pcc"
+      );
+
+      setGeminiWebFetchForTests(async () => {
+        const headers = new Headers();
+        headers.append("set-cookie", "SIDCC=new_sidcc; expires=Fri, 01-Jan-2027 00:00:00 GMT; path=/");
+        headers.append("set-cookie", "__Secure-1PSIDCC=new_1pcc; path=/; Secure");
+        headers.append("set-cookie", "__Secure-3PSIDCC=new_3pcc; path=/; Secure");
+        return new Response("[]", { status: 200, headers });
+      });
+
+      let persisted = "";
+      const result = await rotateAccountCookies(state, {
+        force: true,
+        onCookieRotated: (updated) => {
+          persisted = updated;
+        },
+      });
+
+      expect(result).toBe("new_1pcc");
+      expect(state.cookieMap.get("SIDCC")).toBe("new_sidcc");
+      expect(state.cookieMap.get("__Secure-1PSIDCC")).toBe("new_1pcc");
+      expect(state.cookieMap.get("__Secure-3PSIDCC")).toBe("new_3pcc");
+      expect(persisted).toContain("SIDCC=new_sidcc");
+      expect(persisted).toContain("__Secure-1PSIDCC=new_1pcc");
+      expect(persisted).toContain("__Secure-3PSIDCC=new_3pcc");
+    });
+
+    it("auto-recovers ACCOUNT_STATUS_AUTO_ONLY (1016) via forced RotateCookies without touching Playwright, falling back to profile only if still 1016", async () => {
+      let otCalls = 0;
+      let rotateCalls = 0;
+      let profileCalls = 0;
+
+      const buildStatusResponse = (status) => {
+        const body = new Array(25).fill(null);
+        body[14] = status;
+        body[15] =
+          status === ACCOUNT_STATUS_AVAILABLE
+            ? [["e6fa609c3fa255c0", "4 Neon", "Complex problems", null, null, null, null, null, null, null, null, null, null, null, null, null, null, 3, "4 Neon"]]
+            : [["8c46e95b1a07cecc", "Auto", "Auto", null, null, null, null, null, null, null, null, null, null, null, null, null, null, 6, "Auto"]];
+        return JSON.stringify([["wrb.fr", "otAQ7b", JSON.stringify(body)]]);
+      };
+
+      setGeminiWebFetchForTests(async (url) => {
+        if (url.includes("RotateCookies")) {
+          rotateCalls += 1;
+          return new Response("[]", {
+            status: 200,
+            headers: { "set-cookie": "__Secure-1PSIDCC=fresh_1pcc; Path=/; Secure" },
+          });
+        }
+        if (url.includes("rpcids=otAQ7b")) {
+          otCalls += 1;
+          return new Response(
+            buildStatusResponse(otCalls === 1 ? ACCOUNT_STATUS_AUTO_ONLY : ACCOUNT_STATUS_AVAILABLE),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/app")) {
+          return new Response(buildAppPageHtml(), { status: 200 });
+        }
+        return new Response("ok", { status: 200 });
+      });
+
+      const state1 = await ensureAccountReady({
+        connectionId: "conn-1016-http",
+        cookieStr: "__Secure-1PSID=psid_1016; SAPISID=sap_1016; __Secure-1PSIDCC=stale_1pcc",
+        onProfileCookieRefresh: async () => {
+          profileCalls += 1;
+          return null;
+        },
+      });
+
+      expect(rotateCalls).toBe(1);
+      expect(otCalls).toBe(2);
+      expect(profileCalls).toBe(0);
+      expect(state1.accountStatus).toBe(ACCOUNT_STATUS_AVAILABLE);
+      expect(state1.cookieMap.get("__Secure-1PSIDCC")).toBe("fresh_1pcc");
+
+      // Persistent 1016 triggers onProfileCookieRefresh once if still 1016 after RotateCookies
+      otCalls = 0;
+      rotateCalls = 0;
+      profileCalls = 0;
+      setGeminiWebFetchForTests(async (url) => {
+        if (url.includes("RotateCookies")) {
+          rotateCalls += 1;
+          return new Response("[]", {
+            status: 200,
+            headers: { "set-cookie": "SIDCC=rot_sidcc; Path=/; Secure" },
+          });
+        }
+        if (url.includes("rpcids=otAQ7b")) {
+          otCalls += 1;
+          return new Response(
+            buildStatusResponse(otCalls <= 2 ? ACCOUNT_STATUS_AUTO_ONLY : ACCOUNT_STATUS_AVAILABLE),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/app")) {
+          return new Response(buildAppPageHtml(), { status: 200 });
+        }
+        return new Response("ok", { status: 200 });
+      });
+
+      const state2 = await ensureAccountReady({
+        connectionId: "conn-1016-profile",
+        cookieStr: "__Secure-1PSID=psid_1016_b; SAPISID=sap_1016_b",
+        onProfileCookieRefresh: async () => {
+          profileCalls += 1;
+          return "__Secure-1PSID=psid_1016_b; SAPISID=sap_1016_b; __Secure-1PSIDTS=from_profile";
+        },
+      });
+      expect(rotateCalls).toBe(1);
+      expect(profileCalls).toBe(1);
+      expect(otCalls).toBe(3);
+      expect(state2.accountStatus).toBe(ACCOUNT_STATUS_AVAILABLE);
+    });
+
+    it("fails over fast via firstResponseTimeoutMs before any frame, while keeping full streamTimeoutMs after thought arrives", async () => {
+      const state = getOrCreateAccountState(
+        "conn-fast-timeout",
+        "__Secure-1PSID=psid_ft; SAPISID=sap_ft; __Secure-1PSIDTS=ts_ft"
+      );
+      state.serverToken = "CAMS_ft";
+      state.apiKey = "AIza_ft";
+      state.snlm0e = "sn_ft";
+
+      // Case 1: Google stalls after AID=2 with no thought/text -> throws 504 at firstResponseTimeoutMs (~40ms)
+      setGeminiWebFetchForTests(async (url, options = {}) => {
+        if (url.includes("processSession") && options.body === "count=0") {
+          return new Response('18\n[[0,["c","sid_ft"]]]', {
+            status: 200,
+            headers: { "X-HTTP-Session-Id": "gsess_ft" },
+          });
+        }
+        if (url.includes("RID=rpc")) {
+          const stalledStream = new ReadableStream({
+            start(controller) {
+              options.signal?.addEventListener("abort", () => {
+                try { controller.close(); } catch { /* ignore */ }
+              });
+            },
+          });
+          return new Response(stalledStream, { status: 200 });
+        }
+        if (url.includes("AID=0")) return new Response("8\n[1,1,7]", { status: 200 });
+        if (url.includes("AID=2")) return new Response("8\n[1,2,7]", { status: 200 });
+        return new Response("ok", { status: 200 });
+      });
+
+      const drainSlow = async () => {
+        for await (const ev of runProcessSessionTurn({
+          state,
+          prompt: "stalled",
+          model: "gemini-4-neon",
+          firstResponseTimeoutMs: 40,
+          streamTimeoutMs: 5000,
+          handshakeDelayMs: 0,
+          turnSettleMs: 0,
+        })) {
+          void ev;
+        }
+      };
+      await expect(drainSlow()).rejects.toMatchObject({ status: 504 });
+
+      // Case 2: Thought arrives before firstResponseTimeoutMs (40ms), then pauses 80ms (> 40ms) before final answer -> succeeds under streamTimeoutMs!
+      setGeminiWebFetchForTests(async (url, options = {}) => {
+        if (url.includes("processSession") && options.body === "count=0") {
+          return new Response('18\n[[0,["c","sid_ft2"]]]', {
+            status: 200,
+            headers: { "X-HTTP-Session-Id": "gsess_ft2" },
+          });
+        }
+        if (url.includes("RID=rpc")) {
+          const encoder = new TextEncoder();
+          const fThought = wrapWireFrames([buildReplyFrameBase64({ thought: "Thinking step 1" })]);
+          const fAnswer = wrapWireFrames([
+            buildReplyFrameBase64({ text: "Final answer after deep thinking", complete: true }),
+          ]);
+          const stream = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(encoder.encode(fThought));
+              await new Promise((resolve) => setTimeout(resolve, 80));
+              controller.enqueue(encoder.encode(fAnswer));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        if (url.includes("AID=0")) return new Response("8\n[1,1,7]", { status: 200 });
+        if (url.includes("AID=2")) return new Response("8\n[1,2,7]", { status: 200 });
+        return new Response("ok", { status: 200 });
+      });
+
+      const events = [];
+      for await (const ev of runProcessSessionTurn({
+        state,
+        prompt: "deep think",
+        model: "gemini-4-neon",
+        firstResponseTimeoutMs: 40,
+        streamTimeoutMs: 5000,
+        handshakeDelayMs: 0,
+        turnSettleMs: 0,
+      })) {
+        events.push(ev);
+      }
+      expect(events.some((e) => e.type === "thought")).toBe(true);
+      expect(events.some((e) => e.type === "snapshot" && e.snapshot === "Final answer after deep thinking")).toBe(true);
     });
 
     it("pins connectionId per sessionId, keeps conversation IDs on matching account+model, and resets on account fallback or model change", () => {

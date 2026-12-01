@@ -203,6 +203,85 @@ describe("Gemini Web Session Cleanup & Native Temporary Chat", () => {
       expect(contTemp.some((f) => f.fieldNumber === 46)).toBe(false);
     });
 
+    it("falls back from temporary=true to temporary=false on 504 firstResponseTimeoutMs and flags shouldCleanupCid", async () => {
+      const state = getOrCreateAccountState("conn-temp-504", VALID_COOKIE);
+      state.snlm0e = "AJv_504";
+      state.sid = "-504";
+      state.apiKey = "AIza_504";
+      state.serverToken = "CAMS_504";
+
+      const seenTempFlags = [];
+      let pollCall = 0;
+
+      setGeminiWebFetchForTests(async (url, options = {}) => {
+        const strUrl = String(url);
+        if (strUrl.includes("processSession") && options.body === "count=0") {
+          return new Response('[[0,["c","SID_504","0",8]]]', {
+            status: 200,
+            headers: { "x-http-session-id": "gsid_504" },
+          });
+        }
+        if (strUrl.includes("RID=rpc") && options.method === "GET") {
+          pollCall += 1;
+          if (pollCall === 1) {
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  options.signal?.addEventListener("abort", () => {
+                    try { controller.close(); } catch { /* ignore */ }
+                  });
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            wrapWireFrames([
+              buildReplyFrameBase64({
+                cid: "c_temp_504_rec",
+                rid: "r_504",
+                rcid: "rc_504",
+                text: "Recovered after 504",
+                complete: true,
+              }),
+            ]),
+            { status: 200 }
+          );
+        }
+        if (strUrl.includes("AID=0")) {
+          const inner = decodeProcessSessionSetupBytes(options.body);
+          seenTempFlags.push(inner.some((f) => f.fieldNumber === 46 && f.value === 1));
+          return new Response("2\n[]", { status: 200 });
+        }
+        if (strUrl.includes("AID=2")) {
+          return new Response("[[2,[]]]", { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      });
+
+      const events = [];
+      for await (const ev of runGeminiWebChatTurn({
+        state,
+        prompt: "hi",
+        model: "gemini-3.8-flash",
+        temporary: true,
+        firstResponseTimeoutMs: 35,
+        streamTimeoutMs: 5000,
+        softRetries: 0,
+        handshakeDelayMs: 0,
+        turnSettleMs: 0,
+      })) {
+        events.push(ev);
+      }
+
+      expect(seenTempFlags).toEqual([true, false]);
+      expect(events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("Recovered after 504");
+      expect(events.find((e) => e.type === "ids")).toMatchObject({
+        ids: { cid: "c_temp_504_rec" },
+        shouldCleanupCid: true,
+      });
+    });
+
     it("encodes Hydrogen (1), Neon (3), Carbon (8) in f80 and Low/Medium/High (1/4/2) in f81 with f69=1, f97=1", () => {
       const cases = [
         { model: "56fdd199312815e2", expectedMode: 1, level: 1 }, // Hydrogen + Low

@@ -75,6 +75,7 @@ export default function ProviderDetailPage() {
   const [modelTestErrors, setModelTestErrors] = useState({});
   const [modelsTestError, setModelsTestError] = useState("");
   const [testingModelIds, setTestingModelIds] = useState(() => new Set());
+  const [queuedModelIds, setQueuedModelIds] = useState(() => new Set());
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
@@ -102,6 +103,7 @@ export default function ProviderDetailPage() {
   const [oneByOneResults, setOneByOneResults] = useState({});
   const [oneByOneSummary, setOneByOneSummary] = useState(null);
   const stopOneByOneRef = useRef(false);
+  const modelTestQueueRef = useRef(null);
   const [importingQoderModels, setImportingQoderModels] = useState(false);
   const [importingClineModels, setImportingClineModels] = useState(false);
   const [selectedDemoModel, setSelectedDemoModel] = useState("");
@@ -1382,36 +1384,61 @@ export default function ProviderDetailPage() {
   );
 
   const handleTestModel = async (modelId) => {
-    if (testingModelIds.has(modelId)) return;
-    setTestingModelIds((prev) => new Set(prev).add(modelId));
-    try {
-      const res = await fetch("/api/models/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}` }),
+    if (testingModelIds.has(modelId) || queuedModelIds.has(modelId)) return;
+
+    const runPing = async () => {
+      setQueuedModelIds((prev) => {
+        if (!prev.has(modelId)) return prev;
+        const n = new Set(prev);
+        n.delete(modelId);
+        return n;
       });
-      const data = await res.json();
-      setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
-      setModelTestErrors((prev) => {
-        const next = { ...prev };
-        if (data.ok) delete next[modelId];
-        else next[modelId] = data.error || "Model not reachable";
-        return next;
-      });
-      setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
-    } catch {
-      setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
-      setModelTestErrors((prev) => ({ ...prev, [modelId]: "Network error" }));
-      setModelsTestError("Network error");
-    } finally {
-      setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
+      setTestingModelIds((prev) => new Set(prev).add(modelId));
+      try {
+        const res = await fetch("/api/models/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}` }),
+        });
+        const data = await res.json();
+        setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
+        setModelTestErrors((prev) => {
+          const next = { ...prev };
+          if (data.ok) delete next[modelId];
+          else next[modelId] = data.error || "Model not reachable";
+          return next;
+        });
+        setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
+      } catch {
+        setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+        setModelTestErrors((prev) => ({ ...prev, [modelId]: "Network error" }));
+        setModelsTestError("Network error");
+      } finally {
+        setTestingModelIds((prev) => {
+          const n = new Set(prev);
+          n.delete(modelId);
+          return n;
+        });
+      }
+    };
+
+    const shouldSerialize =
+      providerStorageAlias === "gemini-web" || providerStorageAlias === "muse-web";
+    if (shouldSerialize) {
+      setQueuedModelIds((prev) => new Set(prev).add(modelId));
+      const baseQueue = modelTestQueueRef.current || Promise.resolve();
+      const queued = baseQueue.then(runPing, runPing);
+      modelTestQueueRef.current = queued.catch(() => {});
+      await queued;
+    } else {
+      await runPing();
     }
   };
 
   const handleTryModel = useCallback((fullModelName) => {
     setSelectedDemoModel(fullModelName);
     playgroundRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+  }, [setSelectedDemoModel]);
 
   const playgroundAvailableModels = (() => {
     if (isCompatible) {
@@ -1502,7 +1529,13 @@ export default function ProviderDetailPage() {
     });
 
     return (
-      <div className="flex flex-wrap gap-3">
+      <>
+        {queuedModelIds.size > 0 && (
+          <div className="mb-2 text-xs text-text-muted">
+            Queued ({queuedModelIds.size}): {Array.from(queuedModelIds).join(", ")}
+          </div>
+        )}
+        <div className="flex flex-wrap gap-3">
         {/* Custom models first */}
         {customModelRows.map((model) => (
           <ModelRow
@@ -1650,7 +1683,8 @@ export default function ProviderDetailPage() {
             </div>
           </div>
         )}
-      </div>
+        </div>
+      </>
     );
   };
 

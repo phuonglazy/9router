@@ -16,6 +16,7 @@ import {
 } from "../../utils/geminiCookies.js";
 import { geminiWebFetch } from "./httpClient.js";
 import {
+  ACCOUNT_STATUS_AUTO_ONLY,
   accountModelFamily,
   APP_PAGE_HEADERS,
   DEFAULT_THINKING_LEVEL,
@@ -213,6 +214,7 @@ export async function fetchAccountMetadata(
   state.serverToken = parsed.serverToken;
   state.apiKey = parsed.apiKey;
   state.bl = parsed.bl || REQUEST_BL_PARAM;
+  await applyResponseSetCookies(state, response.headers).catch(() => false);
   state.pushId = parsed.pushId || DEFAULT_UPLOAD_PUSH_ID;
   state.metadataFetchedAt = Date.now();
 
@@ -292,6 +294,7 @@ export async function callGeminiBatchExecute(
       proxyOptions
     );
     const text = await response.text();
+    await applyResponseSetCookies(state, response.headers).catch(() => {});
     return {
       ok: response.ok,
       status: response.status,
@@ -452,8 +455,28 @@ export async function listGeminiConversations(
   };
 }
 
-function extractSidtsFromSetCookie(headers) {
-  if (!headers) return null;
+const ROTATED_SESSION_COOKIE_NAMES = [
+  "__Secure-1PSIDTS",
+  "__Secure-3PSIDTS",
+  "__Secure-1PSIDRTS",
+  "__Secure-3PSIDRTS",
+  "SIDCC",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSIDCC",
+];
+
+const ROTATED_COOKIE_CANONICAL_MAP = new Map(
+  ROTATED_SESSION_COOKIE_NAMES.map((name) => [name.toLowerCase(), name])
+);
+
+const ROTATED_COOKIE_PATTERN = new RegExp(
+  `(?:^|,\\s*)(${ROTATED_SESSION_COOKIE_NAMES.map((n) => n.replace(/[-]/g, "\\-")).join("|")})=([^;\\s,]+)`,
+  "gi"
+);
+
+export function extractRotatedSessionCookies(headers) {
+  const found = {};
+  if (!headers) return found;
   const setCookieList =
     typeof headers.getSetCookie === "function"
       ? headers.getSetCookie()
@@ -461,15 +484,65 @@ function extractSidtsFromSetCookie(headers) {
         ? [headers.get("set-cookie")]
         : [];
   for (const headerLine of setCookieList) {
-    const match = /(?:^|,\s*)__Secure-1PSIDTS=([^;\s,]+)/i.exec(String(headerLine || ""));
-    if (match?.[1]) return match[1].trim();
+    const line = String(headerLine || "");
+    ROTATED_COOKIE_PATTERN.lastIndex = 0;
+    let match;
+    while ((match = ROTATED_COOKIE_PATTERN.exec(line)) !== null) {
+      const canonical = ROTATED_COOKIE_CANONICAL_MAP.get(match[1].toLowerCase()) || match[1];
+      const val = match[2]?.trim();
+      if (val) {
+        found[canonical] = val;
+      }
+    }
   }
-  return null;
+  return found;
+}
+
+export async function applyResponseSetCookies(
+  state,
+  headers,
+  { onCookieRotated = state?.onCookieRotated || null } = {}
+) {
+  if (!state?.cookieMap || !headers) return null;
+  const updates = extractRotatedSessionCookies(headers);
+  const entries = Object.entries(updates);
+  if (entries.length === 0) return null;
+
+  let changed = false;
+  for (const [name, value] of entries) {
+    if (state.cookieMap.get(name) !== value) {
+      state.cookieMap.set(name, value);
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+
+  if (updates["__Secure-1PSIDTS"]) {
+    state.rotatedSidts = updates["__Secure-1PSIDTS"];
+  }
+  state.metadataFetchedAt = 0;
+  state.modelsFetchedAt = 0;
+
+  if (typeof onCookieRotated === "function") {
+    const updatedHeader = serializeCookieMap(state.cookieMap);
+    try {
+      await onCookieRotated(updatedHeader);
+    } catch {
+      /* fail-open on DB persistence */
+    }
+  }
+
+  return (
+    updates["__Secure-1PSIDTS"] ||
+    updates["__Secure-1PSIDCC"] ||
+    updates.SIDCC ||
+    entries[0][1]
+  );
 }
 
 /**
- * Rotate `__Secure-1PSIDTS` cookie for a specific account (`accounts.google.com/RotateCookies`).
- * Throttled to at most once every 15 minutes per account unless `force = true`.
+ * Rotate session cookies (`__Secure-1PSIDTS` / `SIDCC` / `*PSIDCC`) for a specific account
+ * via `accounts.google.com/RotateCookies`. Throttled to once every 15 minutes unless `force = true`.
  */
 export async function rotateAccountCookies(
   state,
@@ -516,23 +589,7 @@ export async function rotateAccountCookies(
     }
     if (!response.ok) return null;
 
-    const newSidts = extractSidtsFromSetCookie(response.headers);
-    if (newSidts) {
-      state.rotatedSidts = newSidts;
-      state.cookieMap.set("__Secure-1PSIDTS", newSidts);
-      state.metadataFetchedAt = 0;
-      state.modelsFetchedAt = 0;
-      const updatedHeader = serializeCookieMap(state.cookieMap);
-      if (typeof onCookieRotated === "function") {
-        try {
-          await onCookieRotated(updatedHeader);
-        } catch {
-          /* fail-open on DB persistence */
-        }
-      }
-      return newSidts;
-    }
-    return null;
+    return applyResponseSetCookies(state, response.headers, { onCookieRotated });
   };
 
   state.rotateInFlight = runRotate().finally(() => {
@@ -557,12 +614,32 @@ export async function ensureAccountReady({
   signal = undefined,
 } = {}) {
   const state = getOrCreateAccountState(connectionId, cookieStr);
+  if (typeof onCookieRotated === "function") {
+    state.onCookieRotated = onCookieRotated;
+  }
+  if (proxyOptions !== undefined) {
+    state.lastProxyOptions = proxyOptions || null;
+  }
   const now = Date.now();
 
   if (now - state.lastRotatedAt >= COOKIE_ROTATE_INTERVAL_MS && !state.rotateInFlight) {
     // Non-blocking background rotation after interval
     rotateAccountCookies(state, { proxyOptions, onCookieRotated }).catch(() => {});
   }
+
+  const applyRefreshedProfileCookies = async () => {
+    if (typeof onProfileCookieRefresh !== "function") return false;
+    const refreshed = await onProfileCookieRefresh().catch(() => null);
+    if (!refreshed) return false;
+    const nextMap = parseGeminiCookieMap(refreshed);
+    if (!nextMap.get("__Secure-1PSID")) return false;
+    state.cookieMap = nextMap;
+    const serialized = serializeCookieMap(state.cookieMap);
+    if (typeof onCookieRotated === "function") {
+      await onCookieRotated(serialized).catch(() => {});
+    }
+    return true;
+  };
 
   const metadataExpired =
     forceRefresh ||
@@ -572,20 +649,6 @@ export async function ensureAccountReady({
     !state.apiKey;
 
   if (metadataExpired) {
-    const applyRefreshedProfileCookies = async () => {
-      if (typeof onProfileCookieRefresh !== "function") return false;
-      const refreshed = await onProfileCookieRefresh().catch(() => null);
-      if (!refreshed) return false;
-      const nextMap = parseGeminiCookieMap(refreshed);
-      if (!nextMap.get("__Secure-1PSID")) return false;
-      state.cookieMap = nextMap;
-      const serialized = serializeCookieMap(state.cookieMap);
-      if (typeof onCookieRotated === "function") {
-        await onCookieRotated(serialized).catch(() => {});
-      }
-      return true;
-    };
-
     try {
       let parsed = await fetchAccountMetadata(state, { proxyOptions, authUser, signal });
       // If `/app` returned HTTP 200 with a Guest page (`PI9WOb` present so `signedIn` is true,
@@ -629,6 +692,31 @@ export async function ensureAccountReady({
   if (modelsExpired) {
     try {
       await fetchAccountModels(state, { proxyOptions, authUser, signal });
+      if (
+        state.accountStatus === ACCOUNT_STATUS_AUTO_ONLY &&
+        state.cookieMap.get("__Secure-1PSID")
+      ) {
+        const rotated = await rotateAccountCookies(state, {
+          force: true,
+          proxyOptions,
+          onCookieRotated,
+          signal,
+        }).catch(() => null);
+        if (rotated) {
+          await fetchAccountMetadata(state, { proxyOptions, authUser, signal }).catch(() => {});
+          await fetchAccountModels(state, { proxyOptions, authUser, signal }).catch(() => {});
+        }
+        if (
+          state.accountStatus === ACCOUNT_STATUS_AUTO_ONLY &&
+          typeof onProfileCookieRefresh === "function"
+        ) {
+          const recoveredFromProfile = await applyRefreshedProfileCookies();
+          if (recoveredFromProfile) {
+            await fetchAccountMetadata(state, { proxyOptions, authUser, signal }).catch(() => {});
+            await fetchAccountModels(state, { proxyOptions, authUser, signal }).catch(() => {});
+          }
+        }
+      }
     } catch {
       // Non-fatal: chat can still proceed using static model modes if otAQ7b fails transiently
       state.modelsFetchedAt = Date.now();

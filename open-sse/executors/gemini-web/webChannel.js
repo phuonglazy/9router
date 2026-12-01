@@ -8,6 +8,7 @@ import { Agent } from "undici";
 import { BLOCKED_HOSTS } from "../../config/mediaConfig.js";
 import { serializeCookieMap } from "../../utils/geminiCookies.js";
 import { fetchImageAsBase64 } from "../../translator/concerns/image.js";
+import { applyResponseSetCookies } from "./accountState.js";
 import { closeIsolatedResponse, geminiWebFetch } from "./httpClient.js";
 import {
   buildModelExtensionBinHeaders,
@@ -53,6 +54,7 @@ export const MAX_CONCURRENT_UPLOADS = 4;
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MB
 export const REMOTE_FETCH_TIMEOUT_MS = 30000;
 export const DEFAULT_QUIET_AFTER_CONTENT_MS = 30000;
+export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45000;
 export const DEFAULT_STREAM_TIMEOUT_MS = 600000;
 export const DEFAULT_TURN_SETTLE_MS = 1500;
 export const DEFAULT_HANDSHAKE_DELAY_MS = 150;
@@ -868,6 +870,7 @@ export async function* runProcessSessionTurn({
   authUser = null,
   proxyOptions = null,
   signal = undefined,
+  firstResponseTimeoutMs = DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
   streamTimeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
   quietAfterContentMs = DEFAULT_QUIET_AFTER_CONTENT_MS,
   turnSettleMs = DEFAULT_TURN_SETTLE_MS,
@@ -967,6 +970,7 @@ export async function* runProcessSessionTurn({
   if (createRes.status === 401 || createRes.status === 403) {
     throw new ChannelAuthError(`Gemini rejected the channel credentials (HTTP ${createRes.status})`);
   }
+  await applyResponseSetCookies(state, createRes.headers).catch(() => {});
   const createBody = await createRes.text();
   if (!createRes.ok) {
     const errCode = extractGeminiErrorCode(createBody);
@@ -1029,6 +1033,7 @@ export async function* runProcessSessionTurn({
         proxyOptions
       );
       resolvePollConnected();
+      await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
 
       if (pollResponse.status === 401 || pollResponse.status === 403) {
         frames.push(new ChannelAuthError(`Gemini poll rejected credentials (HTTP ${pollResponse.status})`));
@@ -1081,6 +1086,7 @@ export async function* runProcessSessionTurn({
       frames.push({ id: "eof", raw: "close" });
     } catch (error) {
       resolvePollConnected();
+      await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
       if (!pollAbortController.signal.aborted) {
         frames.push(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1119,6 +1125,7 @@ export async function* runProcessSessionTurn({
     if (res.status === 401 || res.status === 403) {
       throw new ChannelAuthError(`Gemini send AID=${aid} rejected credentials (HTTP ${res.status})`);
     }
+    await applyResponseSetCookies(state, res.headers).catch(() => {});
     const text = (await res.text()).trim();
     if (!res.ok) {
       const code = extractGeminiErrorCode(text);
@@ -1185,16 +1192,32 @@ export async function* runProcessSessionTurn({
       streamTimeoutMs !== null && streamTimeoutMs !== undefined && Number.isFinite(streamTimeoutMs)
         ? Date.now() + streamTimeoutMs
         : null;
+    const firstResponseDeadline =
+      firstResponseTimeoutMs !== null &&
+      firstResponseTimeoutMs !== undefined &&
+      Number.isFinite(firstResponseTimeoutMs) &&
+      firstResponseTimeoutMs > 0
+        ? Date.now() + firstResponseTimeoutMs
+        : null;
 
     while (true) {
-      // Keep the full `deadline` (`streamTimeoutMs`) while the model is still thinking
-      // (`lastThoughtSnapshot` without `lastSnapshot`) so deep reasoning pauses >30s are
-      // never cut off prematurely; switch to `quietAfterContentMs` only after answer text starts.
+      // Fail over quickly (`firstResponseTimeoutMs`, default 45s) if Google stalls before emitting
+      // any thought or answer text. Keep full `deadline` (`streamTimeoutMs`) once thinking flows,
+      // and switch to `quietAfterContentMs` after answer text starts.
       let timeoutMs = null;
       if (lastSnapshot) {
         timeoutMs = quietAfterContentMs;
-      } else if (deadline !== null) {
-        timeoutMs = Math.max(1, deadline - Date.now());
+      } else {
+        const remainingStreamMs = deadline !== null ? Math.max(1, deadline - Date.now()) : null;
+        if (!lastThoughtSnapshot && firstResponseDeadline !== null) {
+          const remainingFirstMs = Math.max(1, firstResponseDeadline - Date.now());
+          timeoutMs =
+            remainingStreamMs !== null
+              ? Math.min(remainingStreamMs, remainingFirstMs)
+              : remainingFirstMs;
+        } else {
+          timeoutMs = remainingStreamMs;
+        }
       }
 
       let frame;
@@ -1205,8 +1228,12 @@ export async function* runProcessSessionTurn({
           if (lastSnapshot) {
             break;
           }
+          const waitedSec =
+            !lastThoughtSnapshot && firstResponseDeadline !== null
+              ? Math.round((firstResponseTimeoutMs || 0) / 1000)
+              : Math.round((streamTimeoutMs || 0) / 1000);
           const timeoutErr = new Error(
-            `Gemini stream was idle for ${Math.round((streamTimeoutMs || 0) / 1000)} seconds`
+            `Gemini stream was idle for ${waitedSec} seconds`
           );
           timeoutErr.status = 504;
           throw timeoutErr;
@@ -1315,6 +1342,7 @@ export async function* runGeminiWebChatTurn({
   signal = undefined,
   softRetries = 1,
   maxAuthRetries = 1,
+  firstResponseTimeoutMs = DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
   streamTimeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
   quietAfterContentMs = DEFAULT_QUIET_AFTER_CONTENT_MS,
   turnSettleMs = DEFAULT_TURN_SETTLE_MS,
@@ -1349,6 +1377,13 @@ export async function* runGeminiWebChatTurn({
       let authRetried = false;
       while (modeIdx < modeCandidates.length) {
         const activeMode = modeCandidates[modeIdx];
+        const effectiveFirstResponseTimeoutMs =
+          activeTemporary &&
+          !usedTemporaryFallback &&
+          Number.isFinite(firstResponseTimeoutMs) &&
+          firstResponseTimeoutMs > 0
+            ? Math.min(firstResponseTimeoutMs, 15000)
+            : firstResponseTimeoutMs;
         try {
           const turnStream = runProcessSessionTurn({
             state,
@@ -1364,6 +1399,7 @@ export async function* runGeminiWebChatTurn({
             authUser,
             proxyOptions,
             signal,
+            firstResponseTimeoutMs: effectiveFirstResponseTimeoutMs,
             streamTimeoutMs,
             quietAfterContentMs,
             turnSettleMs,
@@ -1470,6 +1506,7 @@ export async function* runGeminiWebChatTurn({
             (error instanceof ModelModeRefusedError ||
               error?.geminiErrorCode === 1050 ||
               error?.geminiErrorCode === 1052 ||
+              error?.status === 504 ||
               /\b105[02]\b/.test(String(error?.message || "")))
           ) {
             activeTemporary = false;
