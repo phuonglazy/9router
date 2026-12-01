@@ -4,6 +4,11 @@
 import crypto from "node:crypto";
 
 export const GEMINI_CLIENT_ID = "56fdd199312815e2";
+export const MODEL_HEADER_BIN_KEY = "x-goog-ext-525001261-bin";
+export const MODEL_HEADER_BIN_AUXILIARY = {
+  "x-goog-ext-73010989-bin": "CAA=",
+  "x-goog-ext-73010990-bin": "CAAQABgA",
+};
 
 // Paths inside a processSession reply frame:
 //   [2,7,1,4,4,5,2,1]     answer text snapshot
@@ -439,4 +444,63 @@ export function buildProcessSessionMessage({
   parts.push(pbMessage(9, Buffer.concat(f9Parts)));
 
   return pbMessage(2, Buffer.concat(parts));
+}
+
+/**
+ * Encode `x-goog-ext-525001261-bin` binary protobuf HTTP header matching Chrome's
+ * `processSession` `$httpHeaders` & request headers:
+ *   f1=1, f5=clientModelId, f7=language, f8=0, f9=[], f12|f13=capacity,
+ *   f15=mode (if integer), f16=thinkingLevelId (1=Low,4=Medium,2=High),
+ *   f17=requestUuid, f18={1: bl} (when `bl` is non-empty).
+ */
+export function buildModelExtensionBinHeader({
+  clientModelId = GEMINI_CLIENT_ID,
+  language = "en",
+  capacity = 1,
+  capacityField = 12,
+  mode = null,
+  thinkingLevelId = null,
+  expandedThinking = false,
+  requestUuid = "",
+  bl = null,
+} = {}) {
+  const resolvedClientModelId = String(clientModelId || GEMINI_CLIENT_ID);
+  const resolvedLanguage = String(language || "en");
+  const resolvedCapacityField = capacityField === 13 ? 13 : 12;
+  const resolvedCapacity = Number.isInteger(capacity) ? capacity : 1;
+  const resolvedLevel = Number.isInteger(thinkingLevelId)
+    ? thinkingLevelId
+    : expandedThinking
+      ? 2
+      : 1;
+  const uuidStr = String(requestUuid || crypto.randomUUID()).toUpperCase();
+
+  const parts = [
+    pbInt(1, 1),
+    pbString(5, resolvedClientModelId),
+    pbString(7, resolvedLanguage),
+    pbInt(8, 0),
+    pbMessage(9, Buffer.alloc(0)),
+    pbInt(resolvedCapacityField, resolvedCapacity),
+  ];
+  if (mode !== null && mode !== undefined && Number.isInteger(mode)) {
+    parts.push(pbInt(15, mode));
+  }
+  parts.push(pbInt(16, resolvedLevel), pbString(17, uuidStr));
+  if (typeof bl === "string" && bl.trim()) {
+    parts.push(pbMessage(18, pbString(1, bl.trim())));
+  }
+
+  return Buffer.concat(parts).toString("base64");
+}
+
+/**
+ * Build the complete binary extension header map (`-525001261-bin`, `-73010989-bin`, `-73010990-bin`)
+ * used by `runProcessSessionTurn` on `$httpHeaders` and WebChannel requests.
+ */
+export function buildModelExtensionBinHeaders(options = {}) {
+  return {
+    [MODEL_HEADER_BIN_KEY]: buildModelExtensionBinHeader(options),
+    ...MODEL_HEADER_BIN_AUXILIARY,
+  };
 }

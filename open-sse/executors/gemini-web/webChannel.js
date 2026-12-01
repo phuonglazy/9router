@@ -10,6 +10,7 @@ import { serializeCookieMap } from "../../utils/geminiCookies.js";
 import { fetchImageAsBase64 } from "../../translator/concerns/image.js";
 import { closeIsolatedResponse, geminiWebFetch } from "./httpClient.js";
 import {
+  buildModelExtensionBinHeaders,
   buildProcessSessionMessage,
   buildProcessSessionSetup,
   FRAME_ANSWERED_MODEL_ID_PATH,
@@ -36,6 +37,7 @@ import {
   getModelHeaders,
   isSoftError,
   makeSapisidHash,
+  MODEL_HEADER_KEY,
   PROCESS_SESSION_HEADERS,
   PROCESS_SESSION_MODE_FALLBACKS,
   PROCESS_SESSION_URL,
@@ -873,11 +875,50 @@ export async function* runProcessSessionTurn({
   pollConnectTimeoutMs = DEFAULT_POLL_CONNECT_TIMEOUT_MS,
 } = {}) {
   const cookieHeader = serializeCookieMap(state.cookieMap);
+  const requestUuid = crypto.randomUUID().toUpperCase();
+  const mode =
+    modeOverride !== undefined
+      ? modeOverride
+      : resolveProcessSessionMode(model, state.accountModels);
+  const clientModelId = resolveClientModelId(model, state.accountModels);
+
   const modelHeaders = getModelHeaders(model, state.accountModels);
+  let capacity = 1;
+  let capacityField = 12;
+  const rawJspb = modelHeaders?.[MODEL_HEADER_KEY];
+  if (typeof rawJspb === "string" && rawJspb.trim().startsWith("[")) {
+    try {
+      const parsedJspb = JSON.parse(rawJspb);
+      if (Array.isArray(parsedJspb)) {
+        if (Number.isInteger(parsedJspb[12])) {
+          capacity = parsedJspb[12];
+          capacityField = 13;
+        } else if (Number.isInteger(parsedJspb[11])) {
+          capacity = parsedJspb[11];
+          capacityField = 12;
+        }
+      }
+    } catch {
+      /* keep default capacity */
+    }
+  }
+
+  const binaryModelHeaders = buildModelExtensionBinHeaders({
+    clientModelId,
+    language,
+    capacity,
+    capacityField,
+    mode,
+    thinkingLevelId,
+    expandedThinking,
+    requestUuid,
+    bl: state?.bl,
+  });
+
   const apiHeaders = {
     ...PROCESS_SESSION_HEADERS,
     cookie: cookieHeader,
-    ...modelHeaders,
+    ...binaryModelHeaders,
   };
   if (authUser !== null && authUser !== undefined && authUser !== "" && authUser !== 0 && authUser !== "0") {
     apiHeaders["x-goog-authuser"] = String(authUser);
@@ -898,7 +939,7 @@ export async function* runProcessSessionTurn({
     `X-Goog-Api-Key:${apiKey}`,
     `X-Server-Token:${serverToken}`,
     "X-WebChannel-Content-Type:application/x-protobuf",
-    ...Object.entries(modelHeaders).map(([name, value]) => `${name}:${value}`),
+    ...Object.entries(binaryModelHeaders).map(([name, value]) => `${name}:${value}`),
   ].join("\r\n");
 
   const createParams = new URLSearchParams({
@@ -1103,16 +1144,10 @@ export async function* runProcessSessionTurn({
       await sleep(handshakeDelayMs, signal);
     }
 
-    const requestUuid = crypto.randomUUID().toUpperCase();
     const normalizedUploads =
       Array.isArray(uploads) && uploads.length > 0
         ? uploads.map((u, idx) => normalizeUploadEntry(u, idx + 1)).filter(Boolean)
         : null;
-    const mode =
-      modeOverride !== undefined
-        ? modeOverride
-        : resolveProcessSessionMode(model, state.accountModels);
-    const clientModelId = resolveClientModelId(model, state.accountModels);
     const setupPayload = buildProcessSessionSetup({
       requestUuid,
       clientModelId,
