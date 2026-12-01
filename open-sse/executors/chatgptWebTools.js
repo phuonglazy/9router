@@ -25,11 +25,22 @@ function sseChunk(data) {
 }
 
 /**
+ * Normalize a custom parser's return value to the `{content, toolCalls, finishReason}`
+ * shape the rest of this module expects. Custom parsers only report calls; the
+ * finish reason follows from whether any were found.
+ */
+function normalizeParsed(result) {
+  const content = typeof result?.content === "string" ? result.content : "";
+  const toolCalls = Array.isArray(result?.toolCalls) && result.toolCalls.length > 0 ? result.toolCalls : null;
+  return { content, toolCalls, finishReason: toolCalls ? "tool_calls" : "stop" };
+}
+
+/**
  * Parse any `<tool>` blocks in a buffered JSON completion's assistant content
  * into OpenAI tool_calls and rewrite the choice. On parse failure the original
  * body passes through untouched.
  */
-async function applyToolCallsToJsonResponse(response, requestedTools, idSeed) {
+async function applyToolCallsToJsonResponse(response, requestedTools, idSeed, parseToolCalls) {
   const bodyText = await response.text();
   try {
     const json = JSON.parse(bodyText);
@@ -39,11 +50,11 @@ async function applyToolCallsToJsonResponse(response, requestedTools, idSeed) {
       typeof rawMessage.reasoning_content === "string" && rawMessage.reasoning_content
         ? rawMessage.reasoning_content
         : undefined;
-    const { content, toolCalls, finishReason } = buildToolAwareResult(
-      rawContent,
-      requestedTools,
-      idSeed
-    );
+    const { content, toolCalls, finishReason } = parseToolCalls
+      ? normalizeParsed(
+          parseToolCalls(rawContent, requestedTools, idSeed)
+        )
+      : buildToolAwareResult(rawContent, requestedTools, idSeed);
     if (toolCalls) {
       json.choices[0].message = {
         role: "assistant",
@@ -130,7 +141,8 @@ export async function buildToolModeResponse(bufferedJson, requestedTools, stream
   const jsonResponse = await applyToolCallsToJsonResponse(
     bufferedJson,
     requestedTools,
-    meta.idSeed ?? "cgpt"
+    meta.idSeed ?? "cgpt",
+    meta.parseToolCalls
   );
   if (!stream) return jsonResponse;
   const completion = await jsonResponse.json();

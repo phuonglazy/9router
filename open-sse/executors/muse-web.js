@@ -54,6 +54,7 @@ import {
   buildMuseToolPrompt,
   extractMuseMessageText,
 } from "./muse-web/prompt.js";
+import { hasUsableToolCall, looksLikeRefusedPlan, parseShellToolCalls } from "./muse-web/shellToolCalls.js";
 import {
   clearMuseConnectionConversationState,
   computeConversationSkeletonFingerprint,
@@ -640,6 +641,11 @@ export async function buildMuseToolResponse(
     created,
     model,
     idSeed: "muw",
+    parseToolCalls: (rawText, tools, seed) => {
+      const shell = parseShellToolCalls(rawText, tools, `${seed}-${Date.now()}`);
+      if (Array.isArray(shell.toolCalls) && shell.toolCalls.length > 0) return shell;
+      return parseToolCallsFromText(rawText, `${seed}-${Date.now()}`, tools);
+    },
   });
 }
 
@@ -1035,6 +1041,7 @@ export class MuseWebExecutor extends BaseExecutor {
             ? buildMuseToolPrompt(prepared.effectiveMessages, {
                 toolNonce: activeToolNonce,
                 localRequestId,
+                requestedTools,
               })
             : buildMusePrompt(messages, { localRequestId });
         }
@@ -1134,6 +1141,7 @@ export class MuseWebExecutor extends BaseExecutor {
               toolNonce: activeToolNonce,
               taskAnchor,
               localRequestId,
+              requestedTools,
             })
           : buildMusePrompt(handoffMessages, { taskAnchor, localRequestId });
       }
@@ -1279,13 +1287,17 @@ export class MuseWebExecutor extends BaseExecutor {
         let toolRepaired = false;
         if (
           requestBody.tool_repair !== false &&
-          hasMalformedToolBlock(fullText, requestedTools) &&
+          !hasUsableToolCall(fullText, requestedTools) &&
+          (hasMalformedToolBlock(fullText, requestedTools) ||
+            looksLikeRefusedPlan(fullText, requestedTools)) &&
           !signal?.aborted
         ) {
           try {
-            const repairReqId = `muw-rep-${crypto.randomUUID().slice(0, 8)}`;
-            const nonceClause = activeToolNonce ? `, "_nonce": "${activeToolNonce}"` : "";
-            const repairPrompt = `Your previous <tool> block had invalid or truncated JSON and could not be parsed. Re-emit ONLY the valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) in plain text without code fences and nothing else.\n\n[Request-ID: ${repairReqId}]`;
+            const repairReqId = `muw-rep-${crypto.randomUUID().slice(2, 10)}`;
+            const repairPrompt = `${buildMuseToolPrompt(
+              [{ role: "user", content: "Repeat the action as one runnable command." }],
+              { requestedTools, localRequestId: repairReqId }
+            )}\n\nThe previous reply could not be executed. Answer with exactly one \`\`\`powershell block that performs the action, and nothing else.\n\n[Request-ID: ${repairReqId}]`;
             const repairBase = await readChatState(page, repairReqId);
             await sendPrompt(page, repairPrompt);
             const repairedText = await pollChat({
@@ -1299,15 +1311,14 @@ export class MuseWebExecutor extends BaseExecutor {
               firstTokenTimeoutMs,
               chatTimeoutMs,
             });
-            const parsedRepair = parseToolCallsFromText(repairedText, "probe", requestedTools);
-            if (Array.isArray(parsedRepair.toolCalls) && parsedRepair.toolCalls.length > 0) {
+            if (hasUsableToolCall(repairedText, requestedTools)) {
               fullText = repairedText;
               toolRepaired = true;
             }
           } catch (repairErr) {
             log?.warn?.(
               "MUSE-WEB",
-              `Tool JSON auto-repair skipped after error: ${repairErr?.message || repairErr}`
+              `Tool protocol auto-repair skipped after error: ${repairErr?.message || repairErr}`
             );
           }
         }

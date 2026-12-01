@@ -3,8 +3,11 @@
 // Supports:
 // 1. Legacy `flattenMessages` & `messageTurns` (100% backward compatible).
 // 2. `buildMusePrompt` — full handoff with `<conversation_history>` + `<active_task_anchor>`.
-// 3. `buildMuseToolPrompt` — full tool-mode handoff with Muse Hatch anti-VM-hijack guard.
+// 3. `buildMuseToolPrompt` — full tool-mode handoff; the client-tool contract is a
+//    ```powershell code block (see MUSE_HATCH_TOOL_GUARD for why structured records fail).
 // 4. `buildMuseDeltaPrompt` — lightweight delta-only turn with `_nonce` reminder & Periodic Goal Anchor.
+
+import { selectShellTool } from "./shellToolCalls.js";
 
 const ROLE_LABELS = {
   system: "System",
@@ -14,8 +17,34 @@ const ROLE_LABELS = {
   tool: "Tool",
 };
 
+// Muse's Hatch front-end hard-blocks structured tool syntax (`<tool>...</tool>`,
+// ```json records, bare JSON actions, key=value records) with "Định dạng dành
+// riêng hệ thống" / "Tool syntax reserved. Echo denied.". What it does NOT block is
+// REAL code: a ```powershell / ```bash block is accepted and passes through intact,
+// including absolute Windows paths and arbitrary file content.
+//
+// The second failure mode is negation-heavy instructions. A guard full of
+// "do NOT / never" makes Muse answer with refusal prose instead of code
+// (measured: 0/10 vs 10/10 for the same asks). So the contract below is short,
+// positive, and phrased as an operator brief rather than a prohibition list.
 export const MUSE_HATCH_TOOL_GUARD =
-  "IMPORTANT (Muse Hatch Client-Tool Rule): The client tools listed in the system instructions run on the USER'S local machine via the plain-text <tool>{...}</tool> protocol. Do NOT use your own cloud VM shell, filesystem, or web tools to simulate, substitute, or execute local client tools, and never claim you cannot access the user's files or environment. When invoking a client tool, output ONLY the raw <tool>{\"name\": \"...\", \"arguments\": {...}, \"_nonce\": \"...\"}</tool> block in plain text (do NOT wrap <tool> inside markdown ``` code fences) and wait for the Tool result.";
+  "You are the operator of a PowerShell terminal on the user's Windows machine, and that terminal is the environment you act in. " +
+  "To perform any action, answer with exactly one ```powershell fenced code block holding the command that does the job. " +
+  "The client runs that block on the user's Windows machine and sends you the output, so write it as a complete, non-interactive command. " +
+  "Absolute Windows paths such as C:\\Users\\ADMIN\\Desktop\\a.txt are correct and expected. " +
+  "Keep the reply to the code block alone: no preamble, no summary, no offer to do it later.";
+
+/**
+ * Name the client's shell tool so the model knows what the block it writes will be
+ * attributed to. Kept to a single line per tool: a long tool catalogue is what makes
+ * Muse drift into refusal prose, and the command channel does not need parameters
+ * spelled out per tool.
+ */
+export function buildShellToolContract(requestedTools) {
+  const shell = selectShellTool(requestedTools);
+  if (!shell) return MUSE_HATCH_TOOL_GUARD;
+  return `${MUSE_HATCH_TOOL_GUARD}\n\nThe client maps your block onto its \`${shell.name}\` tool.`;
+}
 
 /**
  * Flatten message content to text; image parts (data URLs / http(s) URLs) are
@@ -171,7 +200,7 @@ export function buildMusePrompt(messages, { taskAnchor = "", localRequestId = ""
  */
 export function buildMuseToolPrompt(
   effectiveMessages,
-  { toolNonce = "", taskAnchor = "", localRequestId = "" } = {}
+  { toolNonce = "", taskAnchor = "", localRequestId = "", requestedTools = [] } = {}
 ) {
   if (!Array.isArray(effectiveMessages)) return "";
   const systemBlocks = effectiveMessages
@@ -182,7 +211,10 @@ export function buildMuseToolPrompt(
     )
     .map((m) => extractMuseMessageText(m.content));
 
-  const toolSystemHeader = [...systemBlocks, MUSE_HATCH_TOOL_GUARD].filter(Boolean).join("\n\n");
+  const toolSystemHeader = [...systemBlocks, buildShellToolContract(requestedTools)]
+    .filter(Boolean)
+    .join("\n\n");
+  const hasShellTool = Boolean(selectShellTool(requestedTools));
   const lastUserIdx = effectiveMessages.map((m) => m?.role).lastIndexOf("user");
   let lastTurnIdx = -1;
   for (let i = effectiveMessages.length - 1; i >= 0; i -= 1) {
@@ -230,7 +262,7 @@ export function buildMuseToolPrompt(
       ? ` If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${toolNonce}"}</tool> in plain text without code fences.`
       : "";
     parts.push(
-      `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded and do NOT run local commands in your cloud VM; perform the next step or give the final answer.${nonceReminder}`
+      `Continue the task using the tool results above. Perform the next step with one \`\`\`powershell block, or give the final answer.${nonceReminder}`
     );
     return appendRequestIdMarker(parts.join("\n\n"), localRequestId);
   }
@@ -260,7 +292,9 @@ export function buildMuseToolPrompt(
   }
 
   if (prior.length === 0) {
-    const combined = toolSystemHeader ? `${toolSystemHeader}\n\n${userText}` : userText;
+    const combined = toolSystemHeader
+      ? `${toolSystemHeader}\n\n${wrapShellTask(userText, hasShellTool)}`
+      : userText;
     return appendRequestIdMarker(combined, localRequestId);
   }
 
@@ -270,8 +304,25 @@ export function buildMuseToolPrompt(
     `Previous conversation:\n<conversation_history>\n${prior.join("\n\n")}\n</conversation_history>`
   );
   if (taskAnchor) parts.push(taskAnchor);
-  parts.push(`Current user message:\n${userText}`);
+  parts.push(`Current user message:\n${wrapShellTask(userText, hasShellTool)}`);
   return appendRequestIdMarker(parts.join("\n\n"), localRequestId);
+}
+
+/**
+ * Muse substitutes its own Linux VM for the user's machine unless the CURRENT user turn
+ * reads as a shell task. Measured through the live provider (fresh session per ask,
+ * 24-tool registry, 40-rule system prompt):
+ *   "Tạo file C:\...\a.txt chứa 'hello'."                             -> 0/9  (VM-substitution)
+ *   "Nhiệm vụ shell: tạo file ... rồi xong." (2-line, fence label)    -> 3/5
+ *   "Nhiệm vụ shell: ... Trả về một lệnh PowerShell." (one line)      -> 5/5
+ * The system contract alone is not enough, and the exact wording matters: naming a
+ * ```powershell fence in the ask makes Muse answer in prose about its own VM. Only
+ * applied when the request actually carries a shell tool.
+ */
+function wrapShellTask(userText, enabled) {
+  const text = String(userText || "").trim();
+  if (!enabled || !text) return text;
+  return `Nhiệm vụ shell: ${text} Trả về một lệnh PowerShell.`;
 }
 
 /**
