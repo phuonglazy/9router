@@ -366,7 +366,7 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
   });
 
   describe("3. Protobuf codec & payload builders", () => {
-    it("places field 79 (mode) strictly between field 69 and field 80 (thinkingLevelId) in setup payload", () => {
+    it("places field 80 (mode) strictly between field 69 and field 81 (thinkingLevelId) in setup payload", () => {
       const payload = buildProcessSessionSetup({
         requestUuid: "11111111-2222-3333-4444-555555555555",
         mode: 8,
@@ -376,18 +376,20 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
 
       const inner = pbWalk(payload, [1, 8, 5, 1]);
       expect(inner).not.toBeNull();
-      expect(pbIntAt(inner, [79])).toBe(8);
-      expect(pbIntAt(inner, [80])).toBe(4);
-      expect(pbIntAt(inner, [81])).toBe(1);
+      expect(pbIntAt(inner, [69])).toBe(1);
+      expect(pbIntAt(inner, [79])).toBeNull();
+      expect(pbIntAt(inner, [80])).toBe(8);
+      expect(pbIntAt(inner, [81])).toBe(4);
+      expect(pbIntAt(inner, [97])).toBe(1);
 
       const fieldOrder = [...pbFields(inner)].map(([field]) => field);
-      expect(fieldOrder.indexOf(69)).toBeLessThan(fieldOrder.indexOf(79));
-      expect(fieldOrder.indexOf(79)).toBeLessThan(fieldOrder.indexOf(80));
+      expect(fieldOrder.indexOf(69)).toBeLessThan(fieldOrder.indexOf(80));
+      expect(fieldOrder.indexOf(80)).toBeLessThan(fieldOrder.indexOf(81));
 
       const header = pbWalk(payload, [1, 1]);
       expect(pbWalkText(header, [2])).toBe(GEMINI_CLIENT_ID);
 
-      // When mode === null, field 79 is omitted while field 69 and field 80 remain intact
+      // When mode === null, field 80 is omitted while field 69 and field 81 remain intact
       const omittedModePayload = buildProcessSessionSetup({
         requestUuid: "11111111-2222-3333-4444-555555555555",
         mode: null,
@@ -395,9 +397,9 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
         language: "en",
       });
       const omittedInner = pbWalk(omittedModePayload, [1, 8, 5, 1]);
-      expect(pbIntAt(omittedInner, [69])).toBe(2);
-      expect(pbIntAt(omittedInner, [79])).toBeNull();
-      expect(pbIntAt(omittedInner, [80])).toBe(1);
+      expect(pbIntAt(omittedInner, [69])).toBe(1);
+      expect(pbIntAt(omittedInner, [80])).toBeNull();
+      expect(pbIntAt(omittedInner, [81])).toBe(1);
     });
 
     it("encodes setup & message payloads with conversation IDs and real Google attachment schema (AID=0 f1.f4 & AID=2 f9.f3.f3)", () => {
@@ -426,7 +428,7 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(pbWalkText(setupWithUpload, [1, 8, 5, 1, 1, 4, 2])).toBe("photo.png");
       expect(pbWalk(setupWithUpload, [1, 8, 5, 1, 72])).toBeNull();
 
-      // Round 11.1: AID=0 setup encodes conversation cid at inner.f72.f1 strictly between 69 and 79/80
+      // Round 11.1: AID=0 setup encodes conversation cid at inner.f72.f1 strictly between 69 and 80/81
       const setupWithConv = buildProcessSessionSetup({
         requestUuid: "11111111-2222-3333-4444-555555555555",
         mode: 8,
@@ -436,8 +438,8 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(pbWalkText(setupWithConv, [1, 8, 5, 1, 72, 1])).toBe("c_111");
       const convInnerFields = [...pbFields(pbWalk(setupWithConv, [1, 8, 5, 1]))].map(([f]) => f);
       expect(convInnerFields.indexOf(69)).toBeLessThan(convInnerFields.indexOf(72));
-      expect(convInnerFields.indexOf(72)).toBeLessThan(convInnerFields.indexOf(79));
-      expect(convInnerFields.indexOf(79)).toBeLessThan(convInnerFields.indexOf(80));
+      expect(convInnerFields.indexOf(72)).toBeLessThan(convInnerFields.indexOf(80));
+      expect(convInnerFields.indexOf(80)).toBeLessThan(convInnerFields.indexOf(81));
 
       const withConv = buildProcessSessionMessage({
         prompt: "What is in this image?",
@@ -528,7 +530,7 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(resolveLegacyModel("gemini-2.5-flash").model).toBe("gemini-3.8-flash");
       expect(resolveLegacyModel("gemini-3.1-flash-lite").model).toBe("gemini-3.5-flash-lite");
       expect(resolveLegacyModel("gemini-2.5-pro").model).toBe("gemini-3.1-pro");
-      expect(getModelMode("gemini-4-hydrogen")).toBe(9);
+      expect(getModelMode("gemini-4-hydrogen")).toBe(1);
       expect(getModelMode("gemini-4-neon")).toBe(3);
       expect(getModelMode("gemini-4-carbon")).toBe(8);
       expect(getModelMode("gemini-3.5-flash-lite")).toBe(6);
@@ -1593,8 +1595,9 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       return JSON.stringify([["wrb.fr", "otAQ7b", JSON.stringify(body)]]);
     }
 
-    it("resolves 4 Hydrogen mode=1 to null, maps 4 Neon/Carbon to family 'pro', allows gemini-3.8-pro on Pro accounts, and keeps 402 block on Auto-only", () => {
-      expect(UNSUPPORTED_PROCESS_SESSION_MODES.has(1)).toBe(true);
+    it("resolves 4 Hydrogen mode=1, maps 4 Neon/Carbon to family 'pro', allows gemini-3.8-pro on Pro accounts, and keeps 402 block on Auto-only", () => {
+      expect(UNSUPPORTED_PROCESS_SESSION_MODES.has(1)).toBe(false);
+      expect(UNSUPPORTED_PROCESS_SESSION_MODES.has(4)).toBe(true);
       const { status, models } = parseAccountModels(buildGemini4OtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE));
       expect(status).toBe(ACCOUNT_STATUS_AVAILABLE);
 
@@ -1604,8 +1607,8 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       expect(models["8c46e95b1a07cecc"].family).toBeNull();
       expect(models["8c46e95b1a07cecc"].is_auto).toBe(true);
 
-      // 4 Hydrogen reports mode=1 in otAQ7b -> resolveProcessSessionMode omits field 79 (null)
-      expect(resolveProcessSessionMode("56fdd199312815e2", models)).toBeNull();
+      // 4 Hydrogen reports mode=1 in otAQ7b -> resolveProcessSessionMode returns 1 (f80=1 as in live Chrome)
+      expect(resolveProcessSessionMode("56fdd199312815e2", models)).toBe(1);
       expect(resolveProcessSessionMode("e6fa609c3fa255c0", models)).toBe(3);
       expect(resolveProcessSessionMode("95a4c0abcba24364", models)).toBe(8);
 
@@ -1653,12 +1656,12 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
         if (url.includes("AID=0") && options.method === "POST") {
           const pb = Buffer.from(new URLSearchParams(options.body).get("req0___data__"), "base64");
           const inner = pbWalk(pb, [1, 8, 5, 1]);
-          currentAttemptMode = pbIntAt(inner, [79]);
+          currentAttemptMode = pbIntAt(inner, [80]);
           seenSetupModes.push(currentAttemptMode);
           return new Response("8\n[1,1,7]", { status: 200 });
         }
         if (url.includes("AID=2") && options.method === "POST") {
-          // Reject mode 99 with 8\n[1,3,7], accept mode=null (omitted field 79)
+          // Reject mode 99 with 8\n[1,3,7], accept mode=null (omitted field 80)
           if (currentAttemptMode === 99) {
             return new Response("8\n[1,3,7]", { status: 200 });
           }
@@ -1940,10 +1943,11 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       const json = await result.response.json();
       expect(json.choices[0].message.content).toBe("Read PDF, PNG, and MP4 successfully!");
 
-      // Verify 4 Hydrogen omitted field 79 in AID=0 setup because mode=1 in otAQ7b
+      // Verify 4 Hydrogen encodes field 80 = 1 and field 81 = 1 in AID=0 setup (with field 79 omitted)
       const innerAid0 = pbWalk(capturedAid0, [1, 8, 5, 1]);
       expect(pbIntAt(innerAid0, [79])).toBeNull();
       expect(pbIntAt(innerAid0, [80])).toBe(1);
+      expect(pbIntAt(innerAid0, [81])).toBe(1);
 
       // Verify all 3 attachments are present in AID=0 f1.f4 AND AID=2 f9.f3.f3
       const f1Aid0 = pbWalk(innerAid0, [1]);
@@ -2036,8 +2040,8 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
       });
       expect(pbWalkText(neonSetup, [1, 1, 2])).toBe("e6fa609c3fa255c0");
       const inner = pbWalk(neonSetup, [1, 8, 5, 1]);
-      expect(pbIntAt(inner, [79])).toBe(3);
-      expect(pbIntAt(inner, [80])).toBe(2);
+      expect(pbIntAt(inner, [80])).toBe(3);
+      expect(pbIntAt(inner, [81])).toBe(2);
       expect(FRAME_THOUGHT_PATH).toEqual([2, 7, 1, 4, 4, 5, 38, 1, 1]);
     });
 
@@ -2112,8 +2116,8 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
 
       expect(pbWalkText(capturedAid0, [1, 1, 2])).toBe("e6fa609c3fa255c0");
       const innerAid0 = pbWalk(capturedAid0, [1, 8, 5, 1]);
-      expect(pbIntAt(innerAid0, [79])).toBe(3);
-      expect(pbIntAt(innerAid0, [80])).toBe(2);
+      expect(pbIntAt(innerAid0, [80])).toBe(3);
+      expect(pbIntAt(innerAid0, [81])).toBe(2);
       expect(JSON.parse(capturedModelHeader)[4]).toBe("e6fa609c3fa255c0");
 
       const sseText = await streamResult.response.text();
@@ -2174,8 +2178,8 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
           const inner = pbWalk(pb, [1, 8, 5, 1]);
           seenConfigs.push({
             clientModelId: pbWalkText(pb, [1, 1, 2]),
-            mode: pbIntAt(inner, [79]),
-            level: pbIntAt(inner, [80]),
+            mode: pbIntAt(inner, [80]),
+            level: pbIntAt(inner, [81]),
           });
           return new Response("8\n[1,1,7]", { status: 200 });
         }

@@ -39,6 +39,11 @@ import {
   invalidateAccountMetadata,
 } from "./gemini-web/accountState.js";
 import {
+  ensureCleanupSweeperStarted,
+  runCleanupPass,
+  scheduleImmediateCidCleanup,
+} from "./gemini-web/sessionCleanup.js";
+import {
   buildActiveTaskAnchor,
   compactHandoffMessages,
   extractSessionGoalSummary,
@@ -78,6 +83,35 @@ import {
 
 const GEMINI_URL = "https://gemini.google.com/app";
 const DEFAULT_MODEL_ID = "gemini-3.8-flash";
+const AUXILIARY_ONE_SHOT_PREFIX_RE =
+  /^(?:summarize|summarise|translate|extract|classify|write\s+a\s+(?:short\s+)?title|generate\s+a\s+(?:concise\s+)?title|suggest\s+a\s+title|create\s+a\s+title|detect\s+language)\b/i;
+const HEALTHCHECK_ONE_SHOT_RE = /^(?:hi|hello|hey|ping|test|ok|yes|no|\d+\s*[+\-*/]\s*\d+)$/i;
+
+function normalizeHistoryCleanupMode(rawMode) {
+  const norm = typeof rawMode === "string" ? rawMode.trim().toLowerCase() : "";
+  if (norm === "temporary" || norm === "off" || norm === "auto") {
+    return norm;
+  }
+  return "auto";
+}
+
+function isLikelyAuxiliaryOneShot(messages = [], body = {}) {
+  const nonSystem = getNonSystemMessages(messages);
+  if (nonSystem.length !== 1) return false;
+  if (nonSystem[0]?.role !== "user") return false;
+  if (Array.isArray(body?.tools) && body.tools.length > 0) return false;
+  if (extractAttachmentsFromMessages(nonSystem).length > 0) return false;
+
+  const userText = extractMessageText(nonSystem[0]?.content).trim();
+  if (!userText) return false;
+  if (userText.length <= 20 && HEALTHCHECK_ONE_SHOT_RE.test(userText)) {
+    return true;
+  }
+  if (AUXILIARY_ONE_SHOT_PREFIX_RE.test(userText)) {
+    return true;
+  }
+  return false;
+}
 const MAX_HANDOFF_ATTACHMENTS = 10;
 export const PERIODIC_ANCHOR_INTERVAL = 12;
 
@@ -687,6 +721,7 @@ export class GeminiWebExecutor extends BaseExecutor {
     signal,
     log,
     proxyOptions,
+    providerOverrides = null,
   }) {
     const requestBody = body || {};
     const rawRequestedModelId =
@@ -815,12 +850,27 @@ export class GeminiWebExecutor extends BaseExecutor {
       // `reasoning.effort`, `generationConfig.thinkingConfig.thinkingLevel`,
       // `thinkingConfig.thinkingLevel`, or the model suffix (`-low`/`-medium`/`-high`).
       // Treat `"auto"` cleanly as no explicit override instead of rejecting with HTTP 400.
+      let budgetOrTypeThinking = null;
+      const tb = requestBody.thinking;
+      if (tb && typeof tb === "object") {
+        if (Number.isFinite(tb.budget_tokens)) {
+          budgetOrTypeThinking =
+            tb.budget_tokens <= 2048 ? "Low" : tb.budget_tokens <= 12288 ? "Medium" : "High";
+        } else if (tb.type === "enabled") {
+          budgetOrTypeThinking = "High";
+        } else if (tb.type === "disabled") {
+          budgetOrTypeThinking = "Low";
+        }
+      }
+
       const rawThinkingInput =
         requestBody.thinking_level ??
         requestBody.reasoning_effort ??
         (typeof requestBody.reasoning === "object" ? requestBody.reasoning?.effort : null) ??
+        requestBody.output_config?.effort ??
         requestBody.generationConfig?.thinkingConfig?.thinkingLevel ??
         requestBody.thinkingConfig?.thinkingLevel ??
+        budgetOrTypeThinking ??
         parenThinkingLevel ??
         null;
 
@@ -876,6 +926,31 @@ export class GeminiWebExecutor extends BaseExecutor {
       const hasRequestedTools =
         Array.isArray(normalizedBody.tools) && normalizedBody.tools.length > 0;
 
+      const historyCleanupMode = normalizeHistoryCleanupMode(
+        requestBody.history_cleanup ??
+          credentials?.providerSpecificData?.historyCleanup ??
+          providerOverrides?.historyCleanup
+      );
+      if (historyCleanupMode !== "off") {
+        ensureCleanupSweeperStarted();
+      }
+      const explicitEphemeralFlag =
+        requestBody.temporary === true ||
+        credentials?.providerSpecificData?.temporaryRequested === true ||
+        String(
+          credentials?.rawHeaders?.["x-9router-ephemeral"] ??
+            credentials?.providerSpecificData?.ephemeralHeader ??
+            ""
+        ).trim() === "1";
+      const hasExplicitConversationObj = Boolean(requestBody.conversation);
+      const isEphemeralTurn =
+        !hasExplicitConversationObj &&
+        (explicitEphemeralFlag ||
+          historyCleanupMode === "temporary" ||
+          (historyCleanupMode === "auto" &&
+            !hasExplicitSessionKey &&
+            isLikelyAuxiliaryOneShot(messages, normalizedBody)));
+
       const refreshMetadataFn = async () => {
         invalidateAccountMetadata(connectionId, cookie);
         try {
@@ -900,11 +975,13 @@ export class GeminiWebExecutor extends BaseExecutor {
       };
 
       const prepareTurnExecution = async (forceFull = false) => {
-        const explicitConv = !forceFull ? requestBody.conversation || null : null;
-        const savedConversation = !forceFull
-          ? explicitConv ||
-            getConversationState(sessionKey, connectionId, requestedModelId, requestBody)
-          : null;
+        const explicitConv =
+          !forceFull && !isEphemeralTurn ? requestBody.conversation || null : null;
+        const savedConversation =
+          !forceFull && !isEphemeralTurn
+            ? explicitConv ||
+              getConversationState(sessionKey, connectionId, requestedModelId, requestBody)
+            : null;
 
         let sessionMode = "full";
         let activeConversation = null;
@@ -1070,6 +1147,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           prompt,
           model: resolvedModel,
           conversation: activeConversation,
+          temporary: isEphemeralTurn,
           language: requestBody.language || "en",
           uploads,
           thinkingLevelId,
@@ -1089,6 +1167,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         return {
           sessionMode,
           activeConversation,
+          previousCid: savedConversation?.cid || null,
           prompt,
           attachments: turnAttachments,
           hasTools,
@@ -1124,6 +1203,7 @@ export class GeminiWebExecutor extends BaseExecutor {
       const {
         sessionMode,
         activeConversation,
+        previousCid,
         prompt,
         attachments: activeAttachments,
         hasTools,
@@ -1131,18 +1211,30 @@ export class GeminiWebExecutor extends BaseExecutor {
         activeToolNonce,
       } = plan;
 
+      let shouldCleanupAfterTurn = false;
+
       const sanitizeGeminiHeader = (val) =>
         String(val || "")
           .replace(/[\r\n]+/g, " ")
           .trim()
           .slice(0, 120);
 
-      const buildGeminiDiagnosticHeaders = (answeredModelName = null, cidVal = null) => {
+      const buildGeminiDiagnosticHeaders = (
+        answeredModelName = null,
+        cidVal = null,
+        ephemeralHeaderVal = null
+      ) => {
         const hdrs = {
           "x-9router-gemini-model-id": sanitizeGeminiHeader(clientModelId),
           "x-9router-gemini-thinking-level": sanitizeGeminiHeader(thinkingLevelLabel),
           "x-9router-gemini-session-mode": sanitizeGeminiHeader(sessionMode),
         };
+        const resolvedEphemeral =
+          ephemeralHeaderVal ||
+          (shouldCleanupAfterTurn ? "cleanup" : isEphemeralTurn ? "temporary" : null);
+        if (resolvedEphemeral) {
+          hdrs["x-9router-gemini-ephemeral"] = sanitizeGeminiHeader(resolvedEphemeral);
+        }
         const cleanAnswered = sanitizeGeminiHeader(answeredModelName);
         if (cleanAnswered) {
           hdrs["x-9router-gemini-answered-model"] = cleanAnswered;
@@ -1161,14 +1253,33 @@ export class GeminiWebExecutor extends BaseExecutor {
         thinkingLevelId,
         thinkingLevelLabel,
         sessionMode,
+        ephemeral: isEphemeralTurn,
         hasConversation: Boolean(activeConversation),
         imageCount: activeAttachments.length,
         attachmentCount: activeAttachments.length,
         hasTools,
       };
 
-      const persistIds = (ids) => {
+      const persistIds = (ids, eventShouldCleanup = false) => {
         if (!ids?.cid) return;
+        const needsCleanup = Boolean(
+          isEphemeralTurn || eventShouldCleanup || shouldCleanupAfterTurn
+        );
+        if (needsCleanup) {
+          if (eventShouldCleanup || shouldCleanupAfterTurn) {
+            shouldCleanupAfterTurn = true;
+          }
+          if (ids?.cid && (historyCleanupMode !== "off" || explicitEphemeralFlag)) {
+            scheduleImmediateCidCleanup({
+              cid: ids.cid,
+              connectionId,
+              authUser,
+              reason: shouldCleanupAfterTurn ? "ephemeral_fallback" : "ephemeral",
+              proxyOptions,
+            }).catch(() => {});
+          }
+          return;
+        }
         saveConversationState(sessionKey, {
           connectionId,
           cid: ids.cid,
@@ -1176,6 +1287,8 @@ export class GeminiWebExecutor extends BaseExecutor {
           rcid: ids.rcid || "",
           model: requestedModelId,
           turnIndex: (activeConversation?.turnIndex || 0) + 1,
+          isExplicitSession: hasExplicitSessionKey,
+          authUser,
           sentNonSystemCount: nonSystemMessages.length,
           sentNonSystemHash: computeMessagesFingerprint(nonSystemMessages),
           sentSkeletonHash: computeConversationSkeletonFingerprint(nonSystemMessages),
@@ -1186,6 +1299,13 @@ export class GeminiWebExecutor extends BaseExecutor {
           answeredModelName: ids.answered_model_name || null,
           fallbackBody: requestBody,
         });
+        if (historyCleanupMode !== "off" && previousCid && previousCid !== ids.cid) {
+          runCleanupPass({
+            limit: 3,
+            fallbackProxyOptions: proxyOptions,
+            historyCleanupMode,
+          }).catch(() => {});
+        }
       };
 
       // Tool emulation mode buffers the full reply and parses `<tool>{...}</tool>` blocks.
@@ -1197,6 +1317,9 @@ export class GeminiWebExecutor extends BaseExecutor {
         let finalIds = null;
         const consumeToolEvent = (event) => {
           if (!event) return;
+          if (event.shouldCleanupCid) {
+            shouldCleanupAfterTurn = true;
+          }
           if (event.answeredModelName && !answeredModelName) {
             answeredModelName = event.answeredModelName;
           }
@@ -1215,7 +1338,7 @@ export class GeminiWebExecutor extends BaseExecutor {
             if (event.ids?.cid) {
               finalCid = event.ids.cid;
             }
-            persistIds(event.ids);
+            persistIds(event.ids, event.shouldCleanupCid);
           }
         };
 
@@ -1352,6 +1475,11 @@ export class GeminiWebExecutor extends BaseExecutor {
           firstStep?.value?.ids?.cid ||
           activeConversation?.cid ||
           null;
+        const earlyEphemeral = firstStep?.value?.shouldCleanupCid
+          ? "cleanup"
+          : isEphemeralTurn
+            ? "temporary"
+            : null;
 
         const chunkId = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);
@@ -1364,6 +1492,9 @@ export class GeminiWebExecutor extends BaseExecutor {
               let streamedReasoning = "";
               const enqueueEvent = (event) => {
                 if (!event) return;
+                if (event.shouldCleanupCid) {
+                  shouldCleanupAfterTurn = true;
+                }
                 if (event.type === "reasoning" && event.delta) {
                   streamedReasoning += event.delta;
                   controller.enqueue(
@@ -1397,7 +1528,7 @@ export class GeminiWebExecutor extends BaseExecutor {
                     )
                   );
                 } else if (event.type === "ids") {
-                  persistIds(event.ids);
+                  persistIds(event.ids, event.shouldCleanupCid);
                 }
               };
 
@@ -1461,10 +1592,10 @@ export class GeminiWebExecutor extends BaseExecutor {
         return {
           response: new Response(readable, {
             status: 200,
-            headers: {
-              ...SSE_HEADERS_NO_BUFFER,
-              ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid),
-            },
+              headers: {
+                ...SSE_HEADERS_NO_BUFFER,
+                ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid, earlyEphemeral),
+              },
           }),
           url: PROCESS_SESSION_URL,
           headers: MASKED_LOG_HEADERS,
@@ -1479,6 +1610,9 @@ export class GeminiWebExecutor extends BaseExecutor {
       let finalCid = activeConversation?.cid || null;
       const consumeJsonEvent = (event) => {
         if (!event) return;
+        if (event.shouldCleanupCid) {
+          shouldCleanupAfterTurn = true;
+        }
         if (event.answeredModelName && !answeredModelName) {
           answeredModelName = event.answeredModelName;
         }
@@ -1496,7 +1630,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           if (event.ids?.cid) {
             finalCid = event.ids.cid;
           }
-          persistIds(event.ids);
+          persistIds(event.ids, event.shouldCleanupCid);
         }
       };
 

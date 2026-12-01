@@ -449,10 +449,37 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // Use shared chatCore
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    const geminiHistoryCleanup =
+      provider === "gemini-web"
+        ? chatSettings.providerStrategies?.["gemini-web"]?.historyCleanup || "auto"
+        : null;
+    const geminiEphemeralHeader =
+      provider === "gemini-web"
+        ? String(
+            clientRawRequest?.headers?.["x-9router-ephemeral"] ??
+              request?.headers?.get?.("x-9router-ephemeral") ??
+              ""
+          ).trim()
+        : "";
+    const effectiveCredentials =
+      provider === "gemini-web"
+        ? {
+            ...refreshedCredentials,
+            providerSpecificData: {
+              ...(refreshedCredentials?.providerSpecificData || {}),
+              historyCleanup:
+                geminiHistoryCleanup ||
+                refreshedCredentials?.providerSpecificData?.historyCleanup ||
+                "auto",
+              ...(geminiEphemeralHeader ? { ephemeralHeader: geminiEphemeralHeader } : {}),
+              ...(body?.temporary === true ? { temporaryRequested: true } : {}),
+            },
+          }
+        : refreshedCredentials;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
-      credentials: refreshedCredentials,
+      credentials: effectiveCredentials,
       log,
       clientRawRequest,
       connectionId: credentials.connectionId,

@@ -858,6 +858,7 @@ export async function* runProcessSessionTurn({
   model,
   modeOverride = undefined,
   conversation = null,
+  temporary = false,
   language = "en",
   uploads = null,
   thinkingLevelId = null,
@@ -1121,6 +1122,7 @@ export async function* runProcessSessionTurn({
       expandedThinking,
       uploads: normalizedUploads,
       conversation,
+      temporary,
     });
     await send("0", 0, setupPayload);
 
@@ -1268,6 +1270,7 @@ export async function* runGeminiWebChatTurn({
   prompt,
   model,
   conversation = null,
+  temporary = false,
   language = "en",
   uploads = null,
   thinkingLevelId = null,
@@ -1283,6 +1286,9 @@ export async function* runGeminiWebChatTurn({
   handshakeDelayMs = DEFAULT_HANDSHAKE_DELAY_MS,
   pollConnectTimeoutMs = DEFAULT_POLL_CONNECT_TIMEOUT_MS,
 } = {}) {
+  let activeTemporary = Boolean(temporary);
+  let usedTemporaryFallback = false;
+
   for (let softAttempt = 0; softAttempt <= softRetries; softAttempt += 1) {
     let lastReasoning = "";
     let lastContent = "";
@@ -1315,6 +1321,7 @@ export async function* runGeminiWebChatTurn({
             model,
             modeOverride: activeMode,
             conversation,
+            temporary: activeTemporary,
             language,
             uploads,
             thinkingLevelId,
@@ -1419,6 +1426,26 @@ export async function* runGeminiWebChatTurn({
           }
           break;
         } catch (error) {
+          if (
+            activeTemporary &&
+            !usedTemporaryFallback &&
+            !committed &&
+            !lastReasoning &&
+            !signal?.aborted &&
+            (error instanceof ModelModeRefusedError ||
+              error?.geminiErrorCode === 1050 ||
+              error?.geminiErrorCode === 1052 ||
+              /\b105[02]\b/.test(String(error?.message || "")))
+          ) {
+            activeTemporary = false;
+            usedTemporaryFallback = true;
+            modeIdx = 0;
+            heldIds = null;
+            lastContent = "";
+            pendingContent = "";
+            softErrorText = null;
+            continue;
+          }
           if (error instanceof ModelModeRefusedError) {
             if (modeIdx + 1 < modeCandidates.length) {
               modeIdx += 1;
@@ -1442,6 +1469,18 @@ export async function* runGeminiWebChatTurn({
     }
 
     if (softErrorText !== null) {
+      if (
+        activeTemporary &&
+        !usedTemporaryFallback &&
+        !committed &&
+        !lastReasoning &&
+        !signal?.aborted
+      ) {
+        activeTemporary = false;
+        usedTemporaryFallback = true;
+        softAttempt -= 1;
+        continue;
+      }
       if (softAttempt < softRetries) {
         continue;
       }
@@ -1457,6 +1496,12 @@ export async function* runGeminiWebChatTurn({
     }
 
     if (!committed && !lastReasoning) {
+      if (activeTemporary && !usedTemporaryFallback && !signal?.aborted) {
+        activeTemporary = false;
+        usedTemporaryFallback = true;
+        softAttempt -= 1;
+        continue;
+      }
       if (softAttempt < softRetries && !signal?.aborted) {
         continue;
       }
@@ -1466,7 +1511,11 @@ export async function* runGeminiWebChatTurn({
     }
 
     if (heldIds) {
-      yield { type: "ids", ids: heldIds };
+      yield {
+        type: "ids",
+        ids: heldIds,
+        ...(usedTemporaryFallback ? { shouldCleanupCid: true } : {}),
+      };
     }
     return;
   }

@@ -211,21 +211,26 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
   const chatTimeoutMs =
     providerId === "muse-web" ? 60000 : providerId === "gemini-web" ? 45000 : 15000;
 
+  const reqHeaders =
+    providerId === "gemini-web" ? { ...headers, "x-9router-ephemeral": "1" } : headers;
+  const reqBody = {
+    model,
+    // 1024 tokens: reasoning models (ClinePass/kimi-k3, deepseek-v4-pro, etc.) spend
+    // their budget on chain-of-thought before emitting an answer. A tiny probe like
+    // max_tokens:16 starves the answer and yields a false "no choices" failure.
+    // See issue #3010.
+    max_tokens: 1024,
+    stream: false,
+    messages: [{ role: "user", content: "hi" }],
+    ...(providerId === "gemini-web" ? { temporary: true } : {}),
+  };
+
   let res;
   try {
     res = await fetch(`${baseUrl}/api/v1/chat/completions`, {
       method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        // 1024 tokens: reasoning models (ClinePass/kimi-k3, deepseek-v4-pro, etc.) spend
-        // their budget on chain-of-thought before emitting an answer. A tiny probe like
-        // max_tokens:16 starves the answer and yields a false "no choices" failure.
-        // See issue #3010.
-        max_tokens: 1024,
-        stream: false,
-        messages: [{ role: "user", content: "hi" }],
-      }),
+      headers: reqHeaders,
+      body: JSON.stringify(reqBody),
       signal: AbortSignal.timeout(chatTimeoutMs),
     });
   } catch (err) {

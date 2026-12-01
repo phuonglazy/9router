@@ -87,7 +87,7 @@ export const SOFT_ERROR_PREFIXES = [
 ];
 
 export const ACCOUNT_MODEL_MODES = {
-  hydrogen: 9,
+  hydrogen: 1,
   neon: 3,
   carbon: 8,
 };
@@ -126,7 +126,7 @@ export const KNOWN_MODEL_IDS = {
   "95a4c0abcba24364": "pro", // 4 Carbon
 };
 
-export const UNSUPPORTED_PROCESS_SESSION_MODES = new Set([1, 4, 7, 10, 11, 13]);
+export const UNSUPPORTED_PROCESS_SESSION_MODES = new Set([4, 7, 10, 11, 13]);
 export const PROCESS_SESSION_MODE_FALLBACKS = [null, 6, 9];
 
 export const STATIC_MODELS = {

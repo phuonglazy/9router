@@ -276,9 +276,10 @@ export function buildAttachmentMessage(entry, index = 1) {
 
 /**
  * Build the `AID=0` setup payload.
- * When `mode` is an integer (or `undefined`, defaulting to `9`), field 79 (mode) sits strictly
- * between field 69 and field 80 (thinkingLevelId). When `mode === null`, field 79 is omitted
- * (letting Google select the model via `x-goog-ext-525001261-jspb`) while field 80 is always kept.
+ * When `mode` is an integer (or `undefined`, defaulting to `9`), field 80 (mode) sits strictly
+ * between field 69 (or field 72 when `conversation.cid` is present) and field 81 (`thinkingLevelId`).
+ * When `mode === null`, field 80 is omitted while field 81 is always kept.
+ * When `temporary === true` and no `cid` is present, field 46 (`1`) sits between field 28 and 50.
  */
 export function buildProcessSessionSetup({
   requestUuid,
@@ -289,6 +290,7 @@ export function buildProcessSessionSetup({
   expandedThinking = false,
   uploads = null,
   conversation = null,
+  temporary = false,
 } = {}) {
   const uuidStr = String(requestUuid || crypto.randomUUID()).toUpperCase();
   const resolvedClientModelId = String(clientModelId || GEMINI_CLIENT_ID);
@@ -334,23 +336,27 @@ export function buildProcessSessionSetup({
     pbInt(12, 0),
     pbInt(19, 0),
     pbInt(28, 1),
+  ];
+  if (temporary === true && !cidStr) {
+    innerParts.push(pbInt(46, 1));
+  }
+  innerParts.push(
     pbInt(50, 0),
     pbInt(54, 0),
     pbString(60, uuidStr),
     pbInt(68, 0),
-    pbInt(69, 2),
-  ];
+    pbInt(69, 1)
+  );
   if (cidStr) {
     innerParts.push(pbMessage(72, pbString(1, cidStr)));
   }
   if (includeMode) {
-    innerParts.push(pbInt(79, resolvedMode));
+    innerParts.push(pbInt(80, resolvedMode));
   }
   innerParts.push(
-    pbInt(80, resolvedLevel),
-    pbInt(81, 1),
+    pbInt(81, resolvedLevel),
     pbInt(92, 1),
-    pbInt(97, 0),
+    pbInt(97, 1),
     pbInt(99, 1)
   );
 

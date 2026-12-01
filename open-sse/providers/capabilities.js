@@ -854,6 +854,7 @@ function refine(base, provider, model) {
     result.pdf = true;
     result.audioInput = true;
     result.videoInput = true;
+    result.reasoning = true;
   }
 
   // Muse Web supports vision, PDF/document attachments, prompt-emulated tool calling,

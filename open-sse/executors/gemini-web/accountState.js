@@ -45,6 +45,13 @@ const MAX_ACCOUNT_STATES = 200;
 // accountKey -> AccountState
 const accountStates = new Map();
 
+export function getAccountStateByConnectionId(connectionId) {
+  if (!connectionId || typeof connectionId !== "string" || !connectionId.trim()) {
+    return null;
+  }
+  return accountStates.get(`conn:${connectionId.trim()}`) || null;
+}
+
 export function resolveAccountKey(connectionId, cookieStr = "") {
   if (connectionId && typeof connectionId === "string" && connectionId.trim()) {
     return `conn:${connectionId.trim()}`;
@@ -213,76 +220,236 @@ export async function fetchAccountMetadata(
 }
 
 /**
+ * Shared `/_/BardChatUi/data/batchexecute` RPC caller with `snlm0e` bootstrap & 401/403 refresh.
+ */
+export async function callGeminiBatchExecute(
+  state,
+  {
+    rpcid,
+    payload = [],
+    authUser = null,
+    proxyOptions = null,
+    signal = undefined,
+    requireToken = true,
+    retryOnAuthError = true,
+  } = {}
+) {
+  if (requireToken && !state?.snlm0e && state?.cookieMap?.size > 0) {
+    await fetchAccountMetadata(state, { proxyOptions, authUser, signal });
+  }
+
+  const prefix = accountPrefix(authUser);
+  const sendOnce = async () => {
+    const reqId = Math.floor(100000 + Math.random() * 900000);
+    const params = new URLSearchParams({
+      rpcids: rpcid,
+      hl: "en",
+      _reqid: String(reqId),
+      rt: "c",
+      "source-path": prefix ? `${prefix}/app` : "/app",
+      bl: state.bl || REQUEST_BL_PARAM,
+    });
+    if (state.sid) {
+      params.set("f.sid", state.sid);
+    }
+
+    const cookieHeader = serializeCookieMap(state.cookieMap);
+    const headers = {
+      "content-type": "application/x-www-form-urlencoded;charset=utf-8",
+      origin: GEMINI_BASE_URL,
+      referer: `${GEMINI_BASE_URL}${prefix}/app`,
+      "user-agent": APP_PAGE_HEADERS["user-agent"],
+      [MODEL_HEADER_KEY]: "[1,null,null,null,null,null,null,null,[4]]",
+      "x-goog-ext-73010989-jspb": "[0]",
+      "x-same-domain": "1",
+      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    };
+    if (prefix) {
+      headers["x-goog-authuser"] = String(authUser);
+    }
+    const authorization = makeSapisidHash(state.cookieMap);
+    if (authorization) {
+      headers.authorization = authorization;
+    }
+
+    const reqPayload = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const bodyParams = new URLSearchParams({
+      "f.req": JSON.stringify([[[rpcid, reqPayload, null, "generic"]]]),
+    });
+    if (state.snlm0e) {
+      bodyParams.set("at", state.snlm0e);
+    }
+
+    const url = `${GEMINI_BASE_URL}${prefix}/_/BardChatUi/data/batchexecute?${params.toString()}`;
+    const response = await geminiWebFetch(
+      url,
+      {
+        method: "POST",
+        headers,
+        body: bodyParams.toString(),
+        signal,
+      },
+      proxyOptions
+    );
+    const text = await response.text();
+    return {
+      ok: response.ok,
+      status: response.status,
+      text,
+    };
+  };
+
+  let result = await sendOnce();
+  if (
+    !result.ok &&
+    (result.status === 401 || result.status === 403) &&
+    retryOnAuthError &&
+    state?.cookieMap?.size > 0
+  ) {
+    await fetchAccountMetadata(state, { proxyOptions, authUser, signal });
+    result = await sendOnce();
+  }
+  return result;
+}
+
+/**
  * Fetch and parse `otAQ7b` account models for a specific account state.
  */
 export async function fetchAccountModels(
   state,
   { proxyOptions = null, authUser = null, signal = undefined } = {}
 ) {
-  const prefix = accountPrefix(authUser);
-  const reqId = Math.floor(100000 + Math.random() * 900000);
-  const params = new URLSearchParams({
-    rpcids: "otAQ7b",
-    hl: "en",
-    _reqid: String(reqId),
-    rt: "c",
-    "source-path": prefix ? `${prefix}/app` : "/app",
-    bl: state.bl || REQUEST_BL_PARAM,
+  const result = await callGeminiBatchExecute(state, {
+    rpcid: "otAQ7b",
+    payload: [],
+    authUser,
+    proxyOptions,
+    signal,
+    requireToken: false,
+    retryOnAuthError: false,
   });
-  if (state.sid) {
-    params.set("f.sid", state.sid);
-  }
 
-  const cookieHeader = serializeCookieMap(state.cookieMap);
-  const headers = {
-    "content-type": "application/x-www-form-urlencoded;charset=utf-8",
-    origin: GEMINI_BASE_URL,
-    referer: `${GEMINI_BASE_URL}${prefix}/app`,
-    "user-agent": APP_PAGE_HEADERS["user-agent"],
-    [MODEL_HEADER_KEY]: "[1,null,null,null,null,null,null,null,[4]]",
-    "x-goog-ext-73010989-jspb": "[0]",
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
-  };
-  if (prefix) {
-    headers["x-goog-authuser"] = String(authUser);
-  }
-  const authorization = makeSapisidHash(state.cookieMap);
-  if (authorization) {
-    headers.authorization = authorization;
-  }
-
-  const bodyParams = new URLSearchParams({
-    "f.req": JSON.stringify([[["otAQ7b", "[]", null, "generic"]]]),
-  });
-  if (state.snlm0e) {
-    bodyParams.set("at", state.snlm0e);
-  }
-
-  const url = `${GEMINI_BASE_URL}${prefix}/_/BardChatUi/data/batchexecute?${params.toString()}`;
-  const response = await geminiWebFetch(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: bodyParams.toString(),
-      signal,
-    },
-    proxyOptions
-  );
-
-  if (!response.ok) {
-    const err = new Error(`Gemini otAQ7b model discovery returned HTTP ${response.status}`);
-    err.status = response.status;
+  if (!result.ok) {
+    const err = new Error(`Gemini otAQ7b model discovery returned HTTP ${result.status}`);
+    err.status = result.status;
     throw err;
   }
 
-  const text = await response.text();
-  const { status, models } = parseAccountModels(text);
+  const { status, models } = parseAccountModels(result.text);
   state.accountStatus = status;
   state.accountModels = models;
   state.modelsFetchedAt = Date.now();
   state.modeOverrides?.clear();
   return { status, models };
+}
+
+const VALID_CONVERSATION_CID_RE = /^c_[a-z0-9_-]+$/i;
+
+/**
+ * Delete a conversation thread on gemini.google.com via `GzXR5e` batchexecute RPC.
+ */
+export async function deleteGeminiConversation(
+  state,
+  cid,
+  { authUser = null, proxyOptions = null, signal = undefined } = {}
+) {
+  const cleanCid = typeof cid === "string" ? cid.trim() : "";
+  if (!VALID_CONVERSATION_CID_RE.test(cleanCid)) {
+    return { ok: true, skipped: true, cid: cleanCid };
+  }
+
+  const result = await callGeminiBatchExecute(state, {
+    rpcid: "GzXR5e",
+    payload: [cleanCid],
+    authUser,
+    proxyOptions,
+    signal,
+    requireToken: true,
+    retryOnAuthError: true,
+  });
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      cid: cleanCid,
+      error: `Gemini GzXR5e delete returned HTTP ${result.status}`,
+    };
+  }
+  return {
+    ok: true,
+    status: result.status,
+    cid: cleanCid,
+  };
+}
+
+/**
+ * List recent conversation threads on gemini.google.com via `MaZiqc` batchexecute RPC.
+ */
+export async function listGeminiConversations(
+  state,
+  { limit = 20, authUser = null, proxyOptions = null, signal = undefined } = {}
+) {
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 20;
+  const result = await callGeminiBatchExecute(state, {
+    rpcid: "MaZiqc",
+    payload: [safeLimit],
+    authUser,
+    proxyOptions,
+    signal,
+    requireToken: true,
+    retryOnAuthError: true,
+  });
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      conversations: [],
+      error: `Gemini MaZiqc list returned HTTP ${result.status}`,
+    };
+  }
+
+  const seen = new Map();
+  const body = String(result.text || "").replace(/^\)\]\}'\s*/, "");
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("[")) continue;
+    try {
+      const outer = JSON.parse(trimmed);
+      const frames = Array.isArray(outer) ? outer : [];
+      for (const frame of frames) {
+        if (Array.isArray(frame) && frame[0] === "wrb.fr" && frame[1] === "MaZiqc" && typeof frame[2] === "string") {
+          const inner = JSON.parse(frame[2]);
+          const stack = Array.isArray(inner) ? [inner] : [];
+          while (stack.length > 0) {
+            const node = stack.pop();
+            if (!Array.isArray(node)) continue;
+            if (typeof node[0] === "string" && VALID_CONVERSATION_CID_RE.test(node[0])) {
+              if (!seen.has(node[0])) {
+                seen.set(node[0], {
+                  cid: node[0],
+                  title: typeof node[1] === "string" ? node[1] : null,
+                });
+              }
+              continue;
+            }
+            for (const child of node) {
+              if (Array.isArray(child)) stack.push(child);
+            }
+          }
+        }
+      }
+    } catch {
+      /* ignore non-JSON frame lines */
+    }
+  }
+
+  return {
+    ok: true,
+    status: result.status,
+    conversations: Array.from(seen.values()),
+  };
 }
 
 function extractSidtsFromSetCookie(headers) {

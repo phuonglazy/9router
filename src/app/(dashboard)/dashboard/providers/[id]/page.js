@@ -82,6 +82,9 @@ export default function ProviderDetailPage() {
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
   const [providerSessionSticky, setProviderSessionSticky] = useState(true);
+  const [geminiHistoryCleanup, setGeminiHistoryCleanup] = useState("auto");
+  const [cleaningHistory, setCleaningHistory] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState(null);
   const [thinkingMode, setThinkingMode] = useState("auto");
   const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
@@ -352,6 +355,7 @@ export default function ProviderDetailPage() {
           ? Boolean(override.sessionSticky)
           : providerId === "gemini-web" || providerId === "muse-web"
       );
+      setGeminiHistoryCleanup(override.historyCleanup || "auto");
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
       setThinkingMode(thinkingCfg.mode || "auto");
@@ -401,7 +405,12 @@ export default function ProviderDetailPage() {
     }
   };
 
-  const saveProviderStrategy = async (strategy, stickyLimit, nextSessionSticky = providerSessionSticky) => {
+  const saveProviderStrategy = async (
+    strategy,
+    stickyLimit,
+    nextSessionSticky = providerSessionSticky,
+    nextHistoryCleanup = geminiHistoryCleanup
+  ) => {
     try {
       const settingsRes = await fetch("/api/settings", { cache: "no-store" });
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
@@ -418,6 +427,9 @@ export default function ProviderDetailPage() {
         (providerId === "gemini-web" || providerId === "muse-web")
       ) {
         override.sessionSticky = Boolean(nextSessionSticky);
+      }
+      if (providerId === "gemini-web" && nextHistoryCleanup && nextHistoryCleanup !== "auto") {
+        override.historyCleanup = nextHistoryCleanup;
       }
 
       const updated = { ...current };
@@ -442,17 +454,53 @@ export default function ProviderDetailPage() {
     const sticky = enabled ? (providerStickyLimit || "1") : providerStickyLimit;
     if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
     setProviderStrategy(strategy);
-    saveProviderStrategy(strategy, sticky, providerSessionSticky);
+    saveProviderStrategy(strategy, sticky, providerSessionSticky, geminiHistoryCleanup);
   };
 
   const handleStickyLimitChange = (value) => {
     setProviderStickyLimit(value);
-    saveProviderStrategy("round-robin", value, providerSessionSticky);
+    saveProviderStrategy("round-robin", value, providerSessionSticky, geminiHistoryCleanup);
   };
 
   const handleSessionStickyChange = (checked) => {
     setProviderSessionSticky(checked);
-    saveProviderStrategy("round-robin", providerStickyLimit || "1", checked);
+    saveProviderStrategy("round-robin", providerStickyLimit || "1", checked, geminiHistoryCleanup);
+  };
+
+  const handleGeminiHistoryCleanupChange = (nextMode) => {
+    setGeminiHistoryCleanup(nextMode);
+    saveProviderStrategy(providerStrategy, providerStickyLimit, providerSessionSticky, nextMode);
+  };
+
+  const handleCleanGeminiHistory = async () => {
+    if (cleaningHistory) return;
+    setCleaningHistory(true);
+    setCleanupResult(null);
+    try {
+      const res = await fetch("/api/providers/gemini-web/cleanup-sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "all" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCleanupResult({ ok: false, message: data.error || "Cleanup failed" });
+      } else {
+        const cleaned = Number(data.cleanedCount || 0);
+        const failed = Number(data.failedCount || 0);
+        setCleanupResult({
+          ok: failed === 0,
+          message:
+            failed > 0
+              ? `Cleaned ${cleaned} session(s), ${failed} failed`
+              : `Cleaned ${cleaned} session(s)`,
+        });
+      }
+    } catch {
+      setCleanupResult({ ok: false, message: "Cleanup request failed" });
+    } finally {
+      setCleaningHistory(false);
+    }
   };
 
   const saveThinkingConfig = async (mode) => {
@@ -1868,6 +1916,45 @@ export default function ProviderDetailPage() {
                   </div>
                 )}
               </div>
+              {providerId === "gemini-web" && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className="flex items-center gap-1.5"
+                    title="Auto uses temporary chat for one-shot probes/prompts and cleans stale chats; Temporary forces temporary chat on requests; Off disables automatic history cleanup"
+                  >
+                    <span className="text-xs text-text-muted">History Cleanup:</span>
+                    <select
+                      value={geminiHistoryCleanup}
+                      onChange={(e) => handleGeminiHistoryCleanupChange(e.target.value)}
+                      className="px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="temporary">Temporary</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="delete_sweep"
+                    onClick={handleCleanGeminiHistory}
+                    loading={cleaningHistory}
+                  >
+                    Clean History
+                  </Button>
+                  {cleanupResult && (
+                    <span
+                      className={`text-xs px-2 py-0.5 rounded ${
+                        cleanupResult.ok
+                          ? "bg-emerald-500/10 text-emerald-500"
+                          : "bg-red-500/10 text-red-500"
+                      }`}
+                    >
+                      {cleanupResult.message}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
