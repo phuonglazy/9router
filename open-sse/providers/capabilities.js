@@ -856,6 +856,20 @@ function refine(base, provider, model) {
     result.videoInput = true;
   }
 
+  // Muse Web supports vision, PDF/document attachments, prompt-emulated tool calling,
+  // and built-in web search on chat models, excluding dedicated image/video generators.
+  if (
+    (provider === "muse-web" || provider === "mu") &&
+    !/muse-(?:image|video)/i.test(String(model || ""))
+  ) {
+    result.vision = true;
+    result.pdf = true;
+    result.tools = true;
+    result.search = true;
+    result.contextWindow = 200000;
+    result.maxOutput = 64000;
+  }
+
   return result;
 }
 

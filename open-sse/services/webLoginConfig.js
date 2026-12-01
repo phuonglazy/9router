@@ -63,13 +63,50 @@ export const WEB_LOGIN_CONFIGS = {
   "muse-web": {
     loginUrl: "https://muse.ai/",
     cookieDomain: ".muse.ai",
-    // hatch_sess identifies the login; the rest rotate and only enrich the jar.
+    cookieUrls: ["https://muse.ai/", "https://muse.ai/thread/new"],
+    // Both hatch_sess and hatch_native_auth_device are required for a bound
+    // signed-in session; hatch_gw and hatch_vml rotate via /api/session.
     tokenSources: [
       { type: "cookie", name: "hatch_sess" },
+      { type: "cookie", name: "hatch_native_auth_device" },
       { type: "cookie", name: "hatch_gw", optional: true },
       { type: "cookie", name: "hatch_vml", optional: true },
-      { type: "cookie", name: "hatch_native_auth_device", optional: true },
     ],
+    pageCheck: async (context) => {
+      const pages = typeof context?.pages === "function" ? context.pages() : [];
+      if (!Array.isArray(pages) || pages.length === 0) return false;
+      for (const page of pages) {
+        try {
+          const url = typeof page?.url === "function" ? page.url() : "";
+          if (!/^https:\/\/(?:www\.)?muse\.ai(?:\/|$)/i.test(url)) {
+            continue;
+          }
+          if (typeof page?.evaluate !== "function") continue;
+          const assigned = await page.evaluate(async () => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 8000);
+            try {
+              const res = await fetch("/api/session", {
+                credentials: "include",
+                cache: "no-store",
+                signal: ctrl.signal,
+              });
+              if (!res.ok) return false;
+              const body = await res.json().catch(() => null);
+              return body?.status === "assigned";
+            } catch {
+              return false;
+            } finally {
+              clearTimeout(timer);
+            }
+          });
+          if (assigned) return true;
+        } catch {
+          // Page may be mid-navigation; try next tab
+        }
+      }
+      return false;
+    },
   },
   // deepseek-web stores its credential in localStorage, not a cookie.
   // Stored as JSON {"value":"<base64-token>","__version":"0"} or raw token.

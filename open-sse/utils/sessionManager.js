@@ -148,7 +148,7 @@ function extractClientSessionId(headers, body, scope = "") {
         if (v) return v;
     }
     const requestId =
-        scope === "kiro" || scope === "gemini-web"
+        scope === "kiro" || scope === "gemini-web" || scope === "muse-web"
             ? null
             : headerValue(headers, "x-client-request-id");
     if (requestId) return requestId;

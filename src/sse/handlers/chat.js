@@ -23,6 +23,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import { getPinnedConnectionId } from "open-sse/executors/gemini-web/sessionStore.js";
+import { getPinnedMuseConnectionId } from "open-sse/executors/muse-web/sessionStore.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -207,7 +208,7 @@ function sanitizeDiagnosticHeaderValue(val) {
     .slice(0, 120);
 }
 
-const GEMINI_DIAGNOSTIC_HEADER_PREFIX = "x-9router-gemini-";
+const DIAGNOSTIC_HEADER_PREFIXES = ["x-9router-gemini-", "x-9router-muse-"];
 
 export function attachConnectionDiagnosticHeaders(response, credentials) {
   if (!response) return response;
@@ -218,24 +219,24 @@ export function attachConnectionDiagnosticHeaders(response, credentials) {
     ? sanitizeDiagnosticHeaderValue(credentials.connectionName || credentials.connectionId)
     : "";
 
-  const geminiEntries = [];
+  const diagEntries = [];
   if (typeof response.headers?.forEach === "function") {
     response.headers.forEach((value, name) => {
       const key = String(name || "").toLowerCase();
-      if (key.startsWith(GEMINI_DIAGNOSTIC_HEADER_PREFIX)) {
+      if (DIAGNOSTIC_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix))) {
         const cleanVal = sanitizeDiagnosticHeaderValue(value);
-        if (cleanVal) geminiEntries.push([key, cleanVal]);
+        if (cleanVal) diagEntries.push([key, cleanVal]);
       }
     });
   }
 
-  if (!connId && geminiEntries.length === 0) return response;
+  if (!connId && diagEntries.length === 0) return response;
 
   try {
     if (response.headers && typeof response.headers.set === "function") {
       if (connId) response.headers.set("x-9router-connection-id", connId);
       if (connName) response.headers.set("x-9router-connection-name", connName);
-      for (const [key, val] of geminiEntries) {
+      for (const [key, val] of diagEntries) {
         response.headers.set(key, val);
       }
       return response;
@@ -247,7 +248,7 @@ export function attachConnectionDiagnosticHeaders(response, credentials) {
     const headers = new Headers(response.headers);
     if (connId) headers.set("x-9router-connection-id", connId);
     if (connName) headers.set("x-9router-connection-name", connName);
-    for (const [key, val] of geminiEntries) {
+    for (const [key, val] of diagEntries) {
       headers.set(key, val);
     }
     return new Response(response.body, {
@@ -380,12 +381,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
-  const geminiSessionIdentity =
-    provider === "gemini-web"
+  const webSessionIdentity =
+    provider === "gemini-web" || provider === "muse-web"
       ? resolveSessionIdentity({ headers: clientRawRequest?.headers, body, scope: provider })
       : null;
-  const explicitGeminiSessionId =
-    geminiSessionIdentity?.source === "client" ? geminiSessionIdentity.sessionId : null;
+  const explicitWebSessionId =
+    webSessionIdentity?.source === "client" ? webSessionIdentity.sessionId : null;
 
   while (true) {
     if (explicitConnectionId && excludeConnectionIds.size > 0) {
@@ -396,10 +397,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       });
     }
 
-    const softPreferredConnectionId =
-      !explicitConnectionId && provider === "gemini-web"
-        ? getPinnedConnectionId(explicitGeminiSessionId, body)
-        : null;
+    const softPreferredConnectionId = !explicitConnectionId
+      ? provider === "gemini-web"
+        ? getPinnedConnectionId(explicitWebSessionId, body)
+        : provider === "muse-web"
+          ? getPinnedMuseConnectionId(explicitWebSessionId, body)
+          : null
+      : null;
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
       requestedModel: requestedModel || model,
       ...(explicitConnectionId ? { preferredConnectionId: explicitConnectionId } : {}),

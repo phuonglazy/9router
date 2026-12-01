@@ -25,8 +25,8 @@ function isUsageApikeyProvider(providerId) {
 }
 
 function isUsageCookieProvider(providerId) {
-  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.length > 0) {
-    return USAGE_COOKIE_PROVIDERS.includes(providerId);
+  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.includes(providerId)) {
+    return true;
   }
   if (
     Array.isArray(REGISTRY) &&
@@ -34,7 +34,7 @@ function isUsageCookieProvider(providerId) {
   ) {
     return true;
   }
-  return providerId === "gemini-web";
+  return providerId === "gemini-web" || providerId === "muse-web";
 }
 
 // Detect auth-expired messages returned by usage providers instead of throwing
@@ -215,14 +215,16 @@ export async function GET(request, { params }) {
 
     // Fetch usage from provider API
     const isGeminiWeb = connection.provider === "gemini-web";
-    const localTokenStats = isGeminiWeb
+    const isMuseWeb = connection.provider === "muse-web";
+    const isWebUsageWithLocalStats = isGeminiWeb || isMuseWeb;
+    const localTokenStats = isWebUsageWithLocalStats
       ? await getConnectionTokenSummary(connection.id, connection.provider).catch(() => null)
       : null;
     const psd = connection.providerSpecificData || {};
     const profileName =
       psd.profile || (psd.authMethod === "web-login" ? "default" : null);
 
-    const onCookieRotated = isGeminiWeb
+    const onCookieRotated = isWebUsageWithLocalStats
       ? async (updatedCookie) => {
           connection.apiKey = updatedCookie;
           await updateProviderConnection(connection.id, {

@@ -84,12 +84,28 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
   }
 
   if (kind === "image") {
-    const res = await fetch(`${baseUrl}/api/v1/images/generations`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, prompt: "test" }),
-      signal: AbortSignal.timeout(15000),
-    });
+    const imgProviderId = resolveProviderId(String(model).split("/")[0]);
+    const imageTimeoutMs = imgProviderId === "muse-web" ? 60000 : 15000;
+    let res;
+    try {
+      res = await fetch(`${baseUrl}/api/v1/images/generations`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model, prompt: "test" }),
+        signal: AbortSignal.timeout(imageTimeoutMs),
+      });
+    } catch (err) {
+      const latencyMs = Date.now() - start;
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+        return {
+          ok: false,
+          latencyMs,
+          status: 504,
+          error: `Request timed out after ${Math.round(imageTimeoutMs / 1000)}s`,
+        };
+      }
+      throw err;
+    }
     const latencyMs = Date.now() - start;
     const rawText = await res.text().catch(() => "");
     let parsed = null;
@@ -192,7 +208,8 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
   }
 
   const providerId = resolveProviderId(String(model).split("/")[0]);
-  const chatTimeoutMs = providerId === "gemini-web" ? 45000 : 15000;
+  const chatTimeoutMs =
+    providerId === "muse-web" ? 60000 : providerId === "gemini-web" ? 45000 : 15000;
 
   let res;
   try {

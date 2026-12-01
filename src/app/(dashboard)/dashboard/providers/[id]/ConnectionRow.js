@@ -163,7 +163,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     ? "active"  // Cooldown expired u2192 treat as active
     : connection.testStatus;
   const isGeminiSessionExpired =
-    connection.provider === "gemini-web" &&
+    (connection.provider === "gemini-web" || connection.provider === "muse-web") &&
     geminiSessionExpired === true &&
     connection.isActive !== false;
 
@@ -236,11 +236,12 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
                 sessionExpired={geminiSessionExpired}
               />
             )}
-            {connection.providerSpecificData?.profile && connection.provider === "gemini-web" && (
-              <Badge variant="default" size="sm">
-                profile: {connection.providerSpecificData.profile}
-              </Badge>
-            )}
+            {connection.providerSpecificData?.profile &&
+              (connection.provider === "gemini-web" || connection.provider === "muse-web") && (
+                <Badge variant="default" size="sm">
+                  profile: {connection.providerSpecificData.profile}
+                </Badge>
+              )}
             {hasAnyProxy && (
               <Badge variant={proxyBadgeVariant} size="sm">
                 Proxy

@@ -1,8 +1,10 @@
-// Convert OpenAI-style message lists into a single prompt for the muse web chat.
+// Convert OpenAI-style message lists into prompts for the muse.ai Hatch web chat.
 //
-// muse.ai's web UI is a single text box, so multi-turn context and system
-// prompts are serialised into one message. Image parts are extracted separately
-// so the executor can attach them as files.
+// Supports:
+// 1. Legacy `flattenMessages` & `messageTurns` (100% backward compatible).
+// 2. `buildMusePrompt` — full handoff with `<conversation_history>` + `<active_task_anchor>`.
+// 3. `buildMuseToolPrompt` — full tool-mode handoff with Muse Hatch anti-VM-hijack guard.
+// 4. `buildMuseDeltaPrompt` — lightweight delta-only turn with `_nonce` reminder & Periodic Goal Anchor.
 
 const ROLE_LABELS = {
   system: "System",
@@ -12,25 +14,48 @@ const ROLE_LABELS = {
   tool: "Tool",
 };
 
+export const MUSE_HATCH_TOOL_GUARD =
+  "IMPORTANT (Muse Hatch Client-Tool Rule): The client tools listed in the system instructions run on the USER'S local machine via the plain-text <tool>{...}</tool> protocol. Do NOT use your own cloud VM shell, filesystem, or web tools to simulate, substitute, or execute local client tools, and never claim you cannot access the user's files or environment. When invoking a client tool, output ONLY the raw <tool>{\"name\": \"...\", \"arguments\": {...}, \"_nonce\": \"...\"}</tool> block in plain text (do NOT wrap <tool> inside markdown ``` code fences) and wait for the Tool result.";
+
 /**
  * Flatten message content to text; image parts (data URLs / http(s) URLs) are
  * collected into `images` in order.
  */
-function contentToText(content, images) {
+function contentToText(content, images = null) {
   if (content === null || content === undefined) return "";
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts = [];
   for (const part of content) {
     if (!part || typeof part !== "object") continue;
-    if (part.type === "text" || part.type === "input_text" || part.type === "output_text") {
+    if (
+      part.type === "text" ||
+      part.type === "input_text" ||
+      part.type === "output_text" ||
+      (!part.type && typeof part.text === "string")
+    ) {
       if (part.text) parts.push(part.text);
-    } else if (part.type === "image_url" || part.type === "input_image") {
-      const ref = part.image_url && typeof part.image_url === "object" ? part.image_url.url : part.image_url;
+    } else if (images && (part.type === "image_url" || part.type === "input_image")) {
+      const ref =
+        part.image_url && typeof part.image_url === "object"
+          ? part.image_url.url
+          : part.image_url || part.url;
       if (ref) images.push(ref);
     }
   }
   return parts.filter(Boolean).join("\n");
+}
+
+export function extractMuseMessageText(content) {
+  return contentToText(content, null);
+}
+
+function appendRequestIdMarker(promptText, localRequestId) {
+  const base = String(promptText || "").trim();
+  const reqId = typeof localRequestId === "string" ? localRequestId.trim() : "";
+  if (!reqId) return base;
+  if (!base) return `[Request-ID: ${reqId}]`;
+  return `${base}\n\n[Request-ID: ${reqId}]`;
 }
 
 /** Role/text pairs, using the same text extraction as `flattenMessages`. */
@@ -45,9 +70,7 @@ export function messageTurns(messages) {
 
 /**
  * Flatten the full history into the single prompt typed into the muse.ai box.
- *
- * A lone user turn is sent verbatim; anything richer gets role headers plus an
- * [Instruction] suffix telling the agent to answer as the Assistant.
+ * Kept for backward compatibility.
  */
 export function flattenMessages(messages) {
   const images = [];
@@ -70,4 +93,260 @@ export function flattenMessages(messages) {
       "User message. Output only the reply."
   );
   return { text: blocks.join("\n\n"), images };
+}
+
+/**
+ * Build a structured plain-text prompt for full handoff turns (`sessionMode === "full"`).
+ */
+export function buildMusePrompt(messages, { taskAnchor = "", localRequestId = "" } = {}) {
+  if (!Array.isArray(messages)) return "";
+  const normalizedMessages = messages
+    .map((m) => ({
+      role: m?.role,
+      content: extractMuseMessageText(m?.content),
+      tool_call_id: m?.tool_call_id,
+      tool_calls: Array.isArray(m?.tool_calls) ? m.tool_calls : [],
+    }))
+    .filter(
+      (m) =>
+        (typeof m.content === "string" && m.content.trim().length > 0) || m.tool_calls.length > 0
+    );
+
+  const userMessages = normalizedMessages.filter((m) => m.role === "user");
+  const lastUser = userMessages[userMessages.length - 1];
+  const lastUserContent = lastUser?.content ?? "";
+  const lastUserIdx = lastUser ? normalizedMessages.lastIndexOf(lastUser) : -1;
+
+  const priorTurns = normalizedMessages.filter(
+    (m, i) =>
+      i < lastUserIdx &&
+      (m.role === "user" || m.role === "assistant" || m.role === "tool")
+  );
+
+  const systemText = normalizedMessages
+    .filter((m) => m.role === "system" || m.role === "developer")
+    .map((m) => m.content)
+    .filter(Boolean)
+    .join("\n\n");
+
+  if (priorTurns.length === 0 && !systemText) {
+    return appendRequestIdMarker(lastUserContent, localRequestId);
+  }
+  if (priorTurns.length === 0) {
+    return appendRequestIdMarker(`System:\n${systemText}\n\n${lastUserContent}`, localRequestId);
+  }
+
+  const historyLines = [];
+  for (const m of priorTurns) {
+    if (m.content && m.content.trim()) {
+      if (m.role === "assistant") historyLines.push(`Assistant: ${m.content}`);
+      else if (m.role === "tool") {
+        const id = typeof m.tool_call_id === "string" && m.tool_call_id ? m.tool_call_id : "";
+        historyLines.push(id ? `Tool result [${id}]: ${m.content}` : `Tool result: ${m.content}`);
+      } else {
+        historyLines.push(`User: ${m.content}`);
+      }
+    }
+    for (const call of m.tool_calls) {
+      const name = typeof call.function?.name === "string" ? call.function.name : "tool";
+      const args = typeof call.function?.arguments === "string" ? call.function.arguments : "{}";
+      const id = typeof call.id === "string" ? ` [${call.id}]` : "";
+      historyLines.push(`Assistant requested tool${id}: ${name}(${args})`);
+    }
+  }
+
+  const parts = [];
+  if (systemText) parts.push(`System:\n${systemText}`);
+  parts.push(
+    `Previous conversation:\n<conversation_history>\n${historyLines.join("\n\n")}\n</conversation_history>`
+  );
+  if (taskAnchor) parts.push(taskAnchor);
+  parts.push(`Current user message:\n${lastUserContent}`);
+  return appendRequestIdMarker(parts.join("\n\n"), localRequestId);
+}
+
+/**
+ * Build a structured plain-text prompt when prompt-emulated tool calling is active
+ * on a full handoff turn (`sessionMode === "full"`).
+ */
+export function buildMuseToolPrompt(
+  effectiveMessages,
+  { toolNonce = "", taskAnchor = "", localRequestId = "" } = {}
+) {
+  if (!Array.isArray(effectiveMessages)) return "";
+  const systemBlocks = effectiveMessages
+    .filter(
+      (m) =>
+        (m?.role === "system" || m?.role === "developer") &&
+        extractMuseMessageText(m?.content).trim()
+    )
+    .map((m) => extractMuseMessageText(m.content));
+
+  const toolSystemHeader = [...systemBlocks, MUSE_HATCH_TOOL_GUARD].filter(Boolean).join("\n\n");
+  const lastUserIdx = effectiveMessages.map((m) => m?.role).lastIndexOf("user");
+  let lastTurnIdx = -1;
+  for (let i = effectiveMessages.length - 1; i >= 0; i -= 1) {
+    const role = effectiveMessages[i]?.role;
+    if (role && role !== "system" && role !== "developer") {
+      lastTurnIdx = i;
+      break;
+    }
+  }
+
+  if (lastTurnIdx > lastUserIdx) {
+    const chronological = [];
+    for (const m of effectiveMessages) {
+      if (!m || m.role === "system" || m.role === "developer") continue;
+      const textContent = extractMuseMessageText(m.content);
+      if (textContent && textContent.trim()) {
+        if (m.role === "user") chronological.push(`User: ${textContent}`);
+        else if (m.role === "assistant") chronological.push(`Assistant: ${textContent}`);
+        else if (m.role === "tool") {
+          const id = typeof m.tool_call_id === "string" ? m.tool_call_id : "";
+          chronological.push(
+            id ? `Tool result [${id}]: ${textContent}` : `Tool result: ${textContent}`
+          );
+        }
+      }
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      for (const call of calls) {
+        const name = typeof call.function?.name === "string" ? call.function.name : "tool";
+        const args =
+          typeof call.function?.arguments === "string" ? call.function.arguments : "{}";
+        const id = typeof call.id === "string" ? ` [${call.id}]` : "";
+        chronological.push(`Assistant requested tool${id}: ${name}(${args})`);
+      }
+    }
+
+    const parts = [];
+    if (toolSystemHeader) parts.push(toolSystemHeader);
+    if (chronological.length > 0) {
+      parts.push(
+        `Previous conversation:\n<conversation_history>\n${chronological.join("\n\n")}\n</conversation_history>`
+      );
+    }
+    if (taskAnchor) parts.push(taskAnchor);
+    const nonceReminder = toolNonce
+      ? ` If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${toolNonce}"}</tool> in plain text without code fences.`
+      : "";
+    parts.push(
+      `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded and do NOT run local commands in your cloud VM; perform the next step or give the final answer.${nonceReminder}`
+    );
+    return appendRequestIdMarker(parts.join("\n\n"), localRequestId);
+  }
+
+  const lastUserMsg = lastUserIdx >= 0 ? effectiveMessages[lastUserIdx] : undefined;
+  const userText = extractMuseMessageText(lastUserMsg?.content);
+
+  const prior = [];
+  for (const [index, m] of effectiveMessages.entries()) {
+    if (!m || index === lastUserIdx || m.role === "system" || m.role === "developer") continue;
+    const textContent = extractMuseMessageText(m.content);
+    if (textContent && textContent.trim()) {
+      if (m.role === "user") prior.push(`User: ${textContent}`);
+      else if (m.role === "assistant") prior.push(`Assistant: ${textContent}`);
+      else if (m.role === "tool") {
+        const id = typeof m.tool_call_id === "string" ? m.tool_call_id : "";
+        prior.push(id ? `Tool result [${id}]: ${textContent}` : `Tool result: ${textContent}`);
+      }
+    }
+    const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+    for (const call of calls) {
+      const name = typeof call.function?.name === "string" ? call.function.name : "tool";
+      const args = typeof call.function?.arguments === "string" ? call.function.arguments : "{}";
+      const id = typeof call.id === "string" ? ` [${call.id}]` : "";
+      prior.push(`Assistant requested tool${id}: ${name}(${args})`);
+    }
+  }
+
+  if (prior.length === 0) {
+    const combined = toolSystemHeader ? `${toolSystemHeader}\n\n${userText}` : userText;
+    return appendRequestIdMarker(combined, localRequestId);
+  }
+
+  const parts = [];
+  if (toolSystemHeader) parts.push(toolSystemHeader);
+  parts.push(
+    `Previous conversation:\n<conversation_history>\n${prior.join("\n\n")}\n</conversation_history>`
+  );
+  if (taskAnchor) parts.push(taskAnchor);
+  parts.push(`Current user message:\n${userText}`);
+  return appendRequestIdMarker(parts.join("\n\n"), localRequestId);
+}
+
+/**
+ * Build a lightweight Delta-Sync prompt containing ONLY the newly appended messages
+ * (`deltaMessages`) when continuing an active `/thread/<id>` session on muse.ai.
+ */
+export function buildMuseDeltaPrompt(
+  deltaMessages,
+  {
+    hasTools = false,
+    toolNonce = "",
+    requestedTools = [],
+    goalAnchor = "",
+    localRequestId = "",
+  } = {}
+) {
+  if (!Array.isArray(deltaMessages) || deltaMessages.length === 0) return "";
+
+  const onlySingleUser = deltaMessages.length === 1 && deltaMessages[0]?.role === "user";
+  let bodyText = "";
+
+  if (onlySingleUser) {
+    bodyText = extractMuseMessageText(deltaMessages[0].content);
+  } else {
+    const blocks = [];
+    for (const m of deltaMessages) {
+      if (!m) continue;
+      const textContent = extractMuseMessageText(m.content);
+      if (m.role === "tool") {
+        const id = typeof m.tool_call_id === "string" && m.tool_call_id ? m.tool_call_id : "";
+        blocks.push(
+          id ? `Tool result [${id}]:\n${textContent}` : `Tool result:\n${textContent}`
+        );
+      } else if (m.role === "user" && textContent.trim()) {
+        blocks.push(`User: ${textContent}`);
+      } else if (textContent.trim()) {
+        blocks.push(textContent);
+      }
+    }
+    bodyText = blocks.join("\n\n");
+  }
+
+  const cleanGoal = typeof goalAnchor === "string" ? goalAnchor.trim() : "";
+  const anchorBlock = cleanGoal
+    ? `[Session goal anchor: ${cleanGoal} — stay aligned with this objective and do not repeat completed steps.]`
+    : "";
+
+  if (!hasTools) {
+    const plain = [bodyText, anchorBlock].filter(Boolean).join("\n\n");
+    return appendRequestIdMarker(plain, localRequestId);
+  }
+
+  const toolNamesHint =
+    Array.isArray(requestedTools) && requestedTools.length > 0
+      ? requestedTools
+          .map((t) => t?.function?.name)
+          .filter(Boolean)
+          .slice(0, 12)
+          .join(", ")
+      : "";
+  const nonceClause = toolNonce ? `, "_nonce": "${toolNonce}"` : "";
+  const lastRole = deltaMessages[deltaMessages.length - 1]?.role;
+
+  if (lastRole === "tool") {
+    const closing = `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded and do NOT use your cloud VM in place of client tools; perform the next step or give the final answer. If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> in plain text without code fences.`;
+    return appendRequestIdMarker(
+      [bodyText, anchorBlock, closing].filter(Boolean).join("\n\n"),
+      localRequestId
+    );
+  }
+
+  if (!bodyText) return "";
+  const reminder = `[Client protocol reminder: client tools${toolNamesHint ? ` (${toolNamesHint})` : ""} remain active on the user's machine via plain-text <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> (do not use cloud VM tools as substitutes).]`;
+  return appendRequestIdMarker(
+    [bodyText, anchorBlock, reminder].filter(Boolean).join("\n\n"),
+    localRequestId
+  );
 }

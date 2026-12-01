@@ -23,6 +23,7 @@ import { getXiaomiMimoUsage } from "./usage/xiaomi-mimo.js";
 import { getCursorUsage } from "./usage/cursor.js";
 import { getClinepassUsage } from "./usage/clinepass.js";
 import { getGeminiWebUsage } from "./usage/gemini-web.js";
+import { getMuseWebUsage } from "./usage/muse-web.js";
 import { resolveQoderCredentials } from "./qoderModels.js";
 import { getGlmUsage } from "./usage/glm.js";
 import { getCommandCodeUsage } from "./usage/commandcode.js";
@@ -87,6 +88,12 @@ const USAGE_HANDLERS = {
       localTokenStats: c.localTokenStats,
       onCookieRotated: c.onCookieRotated,
       onProfileCookieRefresh: c.onProfileCookieRefresh,
+    }),
+  "muse-web": (c) =>
+    getMuseWebUsage(c.connection, c.proxyOptions, {
+      force: c.force,
+      localTokenStats: c.localTokenStats,
+      onCookieRotated: c.onCookieRotated,
     }),
 };
 

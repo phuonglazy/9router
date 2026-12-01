@@ -148,7 +148,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const sessionSticky =
       providerOverride.sessionSticky !== undefined
         ? Boolean(providerOverride.sessionSticky)
-        : providerId === "gemini-web";
+        : providerId === "gemini-web" || providerId === "muse-web";
 
     let connection;
     // Hard pin: explicit `x-connection-id` header always takes precedence over strategy

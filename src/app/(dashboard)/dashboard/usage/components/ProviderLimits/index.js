@@ -1297,6 +1297,44 @@ export default function ProviderLimits() {
                           )}
                         </div>
                       )}
+                      {conn.provider === "muse-web" && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {quota?.plan && (
+                            <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold text-purple-600 dark:text-purple-300">
+                              {quota.plan}
+                            </span>
+                          )}
+                          {conn.providerSpecificData?.profile && (
+                            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-medium text-text-muted">
+                              profile: {conn.providerSpecificData.profile}
+                            </span>
+                          )}
+                          {quota?.raw?.sessionExpired === true && !isInactive ? (
+                            <Link
+                              href="/dashboard/providers/muse-web"
+                              title="Phiên Muse Web đã hết hạn — bấm để mở trang Muse Web và Login via Browser lại"
+                              className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                            >
+                              <span className="material-symbols-outlined text-[12px]">warning</span>
+                              <span>cần login lại</span>
+                            </Link>
+                          ) : (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                isInactive
+                                  ? "bg-surface-2 text-text-muted"
+                                  : conn.testStatus === "active" || conn.testStatus === "success"
+                                    ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                                    : conn.testStatus === "error" || conn.testStatus === "expired" || conn.testStatus === "unavailable"
+                                      ? "bg-red-500/10 text-red-600 dark:text-red-400"
+                                      : "bg-surface-2 text-text-muted"
+                              }`}
+                            >
+                              {isInactive ? "disabled" : conn.testStatus || "active"}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 

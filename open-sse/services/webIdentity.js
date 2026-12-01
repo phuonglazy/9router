@@ -147,6 +147,25 @@ const PROBES = {
     if (!res.status) return UNKNOWN(res.error);
     if (res.status === 401 || res.status === 403) return REJECTED("muse.ai session cookie is invalid or expired");
     if (!res.ok) return UNKNOWN(`muse.ai returned HTTP ${res.status}`);
+    if (typeof res.text === "string" && res.text.trim()) {
+      try {
+        const json = JSON.parse(res.text);
+        if (json && typeof json === "object") {
+          if (typeof json.status === "string" && json.status && json.status !== "assigned") {
+            return REJECTED("muse.ai session is not signed in");
+          }
+          const email =
+            typeof json.email === "string"
+              ? json.email
+              : typeof json.user?.email === "string"
+                ? json.user.email
+                : "";
+          return OK(email);
+        }
+      } catch {
+        // Non-JSON 200 fallback
+      }
+    }
     return OK("");
   },
 

@@ -1,5 +1,5 @@
 const FORWARDED = new Set(["retry-after", "x-should-retry"]);
-const FORWARDED_PREFIXES = ["anthropic-ratelimit-", "x-9router-gemini-"];
+const FORWARDED_PREFIXES = ["anthropic-ratelimit-", "x-9router-gemini-", "x-9router-muse-"];
 
 export function upstreamResponseHeaders(headers) {
   const out = {};

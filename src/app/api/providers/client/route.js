@@ -18,7 +18,7 @@ function getSupportedUsageProviders() {
       : Array.isArray(REGISTRY)
         ? REGISTRY.filter((r) => r.features?.usage).map((r) => r.id)
         : [];
-  return [...new Set([...list, "gemini-web"])];
+  return [...new Set([...list, "gemini-web", "muse-web"])];
 }
 
 function isUsageApikeyProvider(providerId) {
@@ -29,8 +29,8 @@ function isUsageApikeyProvider(providerId) {
 }
 
 function isUsageCookieProvider(providerId) {
-  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.length > 0) {
-    return USAGE_COOKIE_PROVIDERS.includes(providerId);
+  if (Array.isArray(USAGE_COOKIE_PROVIDERS) && USAGE_COOKIE_PROVIDERS.includes(providerId)) {
+    return true;
   }
   if (
     Array.isArray(REGISTRY) &&
@@ -38,7 +38,7 @@ function isUsageCookieProvider(providerId) {
   ) {
     return true;
   }
-  return providerId === "gemini-web";
+  return providerId === "gemini-web" || providerId === "muse-web";
 }
 
 const SAFE_FIELDS = [

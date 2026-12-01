@@ -7,6 +7,11 @@ import {
   resetSessionStoreForTests,
   saveConversationState,
 } from "../../open-sse/executors/gemini-web/sessionStore.js";
+import {
+  getPinnedMuseConnectionId,
+  resetMuseSessionStoreForTests,
+  saveMuseConversationState,
+} from "../../open-sse/executors/muse-web/sessionStore.js";
 
 const mockConnections = [];
 let mockSettings = {};
@@ -48,6 +53,7 @@ describe("Round Robin Account Rotation & Gemini Web Session Affinity Pinning", (
     mockConnections.length = 0;
     mockSettings = {};
     resetSessionStoreForTests();
+    resetMuseSessionStoreForTests();
   });
 
   describe("1. Round Robin Rotation in getProviderCredentials (auth.js)", () => {
@@ -282,6 +288,50 @@ describe("Round Robin Account Rotation & Gemini Web Session Affinity Pinning", (
         rid: "r_turn1",
         rcid: "rc_turn1",
       });
+    });
+
+    it("enables sessionSticky=true by default for muse-web in round-robin and auto-failovers when pinned account is excluded", async () => {
+      mockConnections.push(
+        { id: "muse-A", provider: "muse-web", name: "Muse A", priority: 1, isActive: true, lastUsedAt: null },
+        { id: "muse-B", provider: "muse-web", name: "Muse B", priority: 2, isActive: true, lastUsedAt: null }
+      );
+      mockSettings = {
+        providerStrategies: {
+          "muse-web": {
+            fallbackStrategy: "round-robin",
+            stickyRoundRobinLimit: 1,
+          },
+        },
+      };
+
+      const fresh1 = await getProviderCredentials("muse-web", null, "muse-chat", {
+        softPreferredConnectionId: null,
+      });
+      const fresh2 = await getProviderCredentials("muse-web", null, "muse-chat", {
+        softPreferredConnectionId: null,
+      });
+      expect([fresh1.connectionId, fresh2.connectionId]).toEqual(["muse-A", "muse-B"]);
+
+      saveMuseConversationState("sess-muse-1", {
+        connectionId: "muse-A",
+        threadUrl: "https://muse.ai/thread/t_sticky_1",
+        turnIndex: 1,
+      });
+      const pinnedId = getPinnedMuseConnectionId("sess-muse-1");
+      expect(pinnedId).toBe("muse-A");
+
+      const stickyPick = await getProviderCredentials("muse-web", null, "muse-chat", {
+        softPreferredConnectionId: pinnedId,
+      });
+      expect(stickyPick.connectionId).toBe("muse-A");
+
+      const failoverPick = await getProviderCredentials(
+        "muse-web",
+        new Set(["muse-A"]),
+        "muse-chat",
+        { softPreferredConnectionId: pinnedId }
+      );
+      expect(failoverPick.connectionId).toBe("muse-B");
     });
   });
 });

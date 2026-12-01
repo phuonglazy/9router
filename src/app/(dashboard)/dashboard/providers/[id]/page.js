@@ -348,7 +348,9 @@ export default function ProviderDetailPage() {
       setProviderStrategy(override.fallbackStrategy || null);
       setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
       setProviderSessionSticky(
-        override.sessionSticky !== undefined ? Boolean(override.sessionSticky) : providerId === "gemini-web"
+        override.sessionSticky !== undefined
+          ? Boolean(override.sessionSticky)
+          : providerId === "gemini-web" || providerId === "muse-web"
       );
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
@@ -411,7 +413,10 @@ export default function ProviderDetailPage() {
       if (strategy === "round-robin" && stickyLimit !== "") {
         override.stickyRoundRobinLimit = Math.max(1, Math.floor(Number(stickyLimit) || 1));
       }
-      if (strategy === "round-robin" && providerId === "gemini-web") {
+      if (
+        strategy === "round-robin" &&
+        (providerId === "gemini-web" || providerId === "muse-web")
+      ) {
         override.sessionSticky = Boolean(nextSessionSticky);
       }
 
@@ -1848,7 +1853,7 @@ export default function ProviderDetailPage() {
                         className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
                       />
                     </div>
-                    {providerId === "gemini-web" && (
+                    {(providerId === "gemini-web" || providerId === "muse-web") && (
                       <div
                         className="flex items-center gap-1.5"
                         title="Keep ongoing multi-turn chats on the same account/session for Delta-Sync; new chats still rotate across accounts and rate-limited accounts auto-failover"

@@ -249,7 +249,8 @@ async function launchBrowser(options) {
   }
 }
 
-function parseCookieString(raw, domain) {
+export function parseCookieString(raw, domain) {
+  const cleanHost = String(domain || "").trim().replace(/^\.+/, "");
   return raw
     .split(";")
     .map((p) => p.trim())
@@ -260,6 +261,17 @@ function parseCookieString(raw, domain) {
       const name = pair.slice(0, eq).trim();
       const value = pair.slice(eq + 1).trim();
       if (!name || !value) return null;
+      if (name.startsWith("__Host-") && cleanHost) {
+        return {
+          name,
+          value,
+          url: `https://${cleanHost}`,
+          expires: -1,
+          httpOnly: false,
+          secure: true,
+          sameSite: "Lax",
+        };
+      }
       return {
         name,
         value,

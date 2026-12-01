@@ -886,6 +886,7 @@ export function parseQuotaData(provider, data) {
         break;
 
       case "gemini-web":
+      case "muse-web":
         if (data.quotas) {
           Object.entries(data.quotas).forEach(([name, quota]) => {
             normalizedQuotas.push({
@@ -903,6 +904,7 @@ export function parseQuotaData(provider, data) {
               currency: quota.currency,
               unit: quota.unit,
               emptyMessage: quota.emptyMessage || null,
+              neverExpires: quota.neverExpires === true,
             });
           });
         }
@@ -954,6 +956,20 @@ export function parseQuotaData(provider, data) {
       (a, b) =>
         (GEMINI_WEB_QUOTA_ORDER[a.name] ?? 99) -
         (GEMINI_WEB_QUOTA_ORDER[b.name] ?? 99)
+    );
+    return normalizedQuotas;
+  }
+
+  if (provider?.toLowerCase() === "muse-web") {
+    const MUSE_WEB_QUOTA_ORDER = {
+      "Weekly limit": 0,
+      "Additional tokens": 1,
+      "Tokens (24h)": 2,
+    };
+    normalizedQuotas.sort(
+      (a, b) =>
+        (MUSE_WEB_QUOTA_ORDER[a.name] ?? 99) -
+        (MUSE_WEB_QUOTA_ORDER[b.name] ?? 99)
     );
     return normalizedQuotas;
   }

@@ -49,9 +49,9 @@ export async function POST(request, { params }) {
     const results = [{ modelId: first.id, name: first.name || first.id, ...firstResult }];
 
     if (rest.length > 0) {
-      if (providerId === "gemini-web") {
-        // Run sequentially for gemini-web to avoid concurrent WebChannel collisions
-        // and BardErrorInfo 1095 burst limits on a single Google cookie account.
+      if (providerId === "gemini-web" || providerId === "muse-web") {
+        // Run sequentially for gemini-web and muse-web to avoid concurrent
+        // session/tab collisions and burst limits on a single cookie account.
         for (const model of rest) {
           const result = await pingModelByKind(
             `${alias}/${model.id}`,

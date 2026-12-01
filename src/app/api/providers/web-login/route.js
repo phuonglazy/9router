@@ -11,6 +11,7 @@ import {
 import { getWebLoginConfig, listWebLoginProviders } from "open-sse/services/webLoginConfig.js";
 import { fetchWebIdentity } from "open-sse/services/webIdentity.js";
 import { extractGeminiPsid } from "open-sse/utils/geminiCookies.js";
+import { extractMuseSessHash } from "open-sse/executors/muse-web/session.js";
 import { getGeminiWebUsage } from "open-sse/services/usage/gemini-web.js";
 
 /**
@@ -63,15 +64,19 @@ export async function GET(request) {
         .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
       const webLoginRows = allProviderRows.filter((c) => c.providerSpecificData?.authMethod === "web-login");
       const incomingPsid = provider === "gemini-web" ? extractGeminiPsid(session.credential) : "";
+      const incomingMuseHash = provider === "muse-web" ? extractMuseSessHash(session.credential) : "";
 
       // Re-login refreshes the credential in place. Match by account email first;
-      // if Google omitted oPEP7c (email === ""), match by __Secure-1PSID so a
-      // second Google account never overwrites the first account's row.
+      // when email is omitted, match by provider session fingerprint (__Secure-1PSID
+      // for gemini-web, SHA-256 of hatch_sess for muse-web) so a second account
+      // never overwrites the first account's row.
       let existing = null;
       if (email) {
         existing = webLoginRows.find((c) => c.email === email) || allProviderRows.find((c) => c.email === email);
       } else if (incomingPsid) {
         existing = allProviderRows.find((c) => extractGeminiPsid(c.apiKey || "") === incomingPsid) || null;
+      } else if (incomingMuseHash) {
+        existing = allProviderRows.find((c) => extractMuseSessHash(c.apiKey || "") === incomingMuseHash) || null;
       } else if (webLoginRows.length === 1) {
         existing = webLoginRows[0];
       }

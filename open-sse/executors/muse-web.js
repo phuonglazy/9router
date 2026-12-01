@@ -1,33 +1,76 @@
-// MuseWebExecutor — muse.ai Hatch (muse.ai) session provider
+// MuseWebExecutor — muse.ai Hatch (muse.ai) full session provider
 //
-// Routes requests through muse.ai's Hatch web client using browser cookies +
-// Playwright DOM automation. The Hatch agent runs in a cloud VM: chat replies
-// stream into the agent bubble, and image/video requests finish as inline
-// attachments that are downloaded in-page as base64.
-//
-// Auth: cookie-based (hatch_sess + rotating hatch_gw/hatch_vml/...) from muse.ai
-// Method: /api/session renewal (plain HTTP) + Playwright DOM automation
-//
-// Session renewal rotates the cookie jar via Set-Cookie on every request; the
-// rotated jar is re-seeded into the pooled browser context each time.
+// Upgraded with full Muse2Api + GeminiWeb parity:
+// - Full OpenAI/Claude/Responses tool calling (`<tool>{...}</tool>` + `_nonce` + 1x Auto-Repair)
+// - Multimodal attachments (images, PDFs, code/text documents) with SSRF guard & delta dedupe
+// - Session Continuity + Warm Tab Pool (`https://muse.ai/thread/<id>`) + Resilient Delta-Sync
+// - Smart Handoff (`compactHandoffMessages` + `buildActiveTaskAnchor`) & Periodic Goal Anchor
+// - Real token estimation (`estimateGeminiWebTokens`, `skipContextBuffer: true`)
+// - Diagnostic headers (`x-9router-muse-session-mode`, `x-9router-muse-thread-id`, `x-9router-muse-tool-repaired`)
+// - 100% backward compatible `_openThreadPage` and `generateMedia` (image/video)
 
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import { normalizeCookieHeaderInput } from "../utils/webCookieAuth.js";
 import { BaseExecutor } from "./base.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
-import { isMissingBrowserExecutable, resolveSystemChromeExecutable } from "./browserExecutableCheck.js";
+import {
+  isMissingBrowserExecutable,
+  resolveSystemChromeExecutable,
+} from "./browserExecutableCheck.js";
 import { acquireBrowserContext, releaseBrowserContext } from "../services/browserPool.js";
 import {
-  NEW_THREAD_URL,
-  parseCookiePairs,
-  toMuseCookies,
-  renewSession,
+  getToolNonce,
+  hasMalformedToolBlock,
+  parseToolCallsFromText,
+  prepareToolMessages,
+  setToolNonce,
+} from "../translator/webTools.js";
+import { buildToolModeResponse } from "./chatgptWebTools.js";
+import { estimateGeminiWebTokens, PERIODIC_ANCHOR_INTERVAL } from "./gemini-web.js";
+import {
+  buildActiveTaskAnchor,
+  compactHandoffMessages,
+  extractSessionGoalSummary,
+} from "./gemini-web/contextOptimizer.js";
+import { inferMimeTypeFromName } from "./gemini-web/protobuf.js";
+import {
+  extractAttachmentsFromMessages,
+  fetchRemoteAttachment,
+} from "./gemini-web/webChannel.js";
+import {
+  isMuseThreadUrl,
   MuseWebAuthError,
-  MuseWebUpstreamError,
   MuseWebQuotaError,
   MuseWebTimeoutError,
+  MuseWebUpstreamError,
+  NEW_THREAD_URL,
+  parseCookiePairs,
+  renewSession,
+  toMuseCookies,
 } from "./muse-web/session.js";
-import { flattenMessages } from "./muse-web/prompt.js";
+import {
+  buildMuseDeltaPrompt,
+  buildMusePrompt,
+  buildMuseToolPrompt,
+  extractMuseMessageText,
+} from "./muse-web/prompt.js";
+import {
+  clearMuseConnectionConversationState,
+  computeConversationSkeletonFingerprint,
+  computeMessagesFingerprint,
+  computeSystemFingerprint,
+  computeToolsFingerprint,
+  getMuseConversationState,
+  getNonSystemMessages,
+  isMultiTurnBody,
+  saveMuseConversationState,
+} from "./muse-web/sessionStore.js";
+import {
+  acquireAccountLease,
+  acquireMuseTab,
+  releaseMuseTab,
+  resolveMuseAccountKey,
+} from "./muse-web/tabPool.js";
 import * as dom from "./muse-web/dom.js";
 
 export { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
@@ -38,33 +81,34 @@ const DEFAULT_MODEL_ID = "muse-chat";
 
 const PAGE_READY_TIMEOUT_MS = 45000;
 const POLL_INTERVAL_MS = 300;
-// Polls with unchanged text before the reply counts as finished. FORCE fires
-// even while the stop button is still up (the UI occasionally leaves it stuck).
 const STABLE_POLLS_DONE = 4;
 const STABLE_POLLS_FORCE = 12;
 const STALL_AFTER_MS = 15000;
 const FIRST_TOKEN_TIMEOUT_MS = 45000;
 const CHAT_TIMEOUT_MS = 300000;
+const THREAD_URL_SETTLE_MS = 1200;
 
-// muse.ai posts a completion sentence ("Here's your video…") a few seconds
-// before the media attachment's blob src is ready, so a reply that is "text
-// only" right now may still be finalising. Keep waiting this long for the
-// attachment to appear/load before treating the reply as a refusal.
 const MEDIA_GRACE = { video: 90000, image: 8000 };
-// The timeout is soft while muse.ai is visibly still working (stop button
-// shown or attachment loading): giving up then threw away images that landed
-// a minute later, and the failover started the whole generation over.
 const OVERRUN_FACTOR = 2.5;
 const MEDIA_POLL_MS = 600;
 const IMAGE_TIMEOUT_MS = 240000;
 const VIDEO_TIMEOUT_MS = 600000;
-const MAX_CHAT_IMAGES = 8;
+const MAX_CHAT_ATTACHMENTS = 8;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const MASKED_LOG_HEADERS = {
+  Cookie: "[REDACTED]",
+};
+
+const sleep = (ms) =>
+  new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-function formatChatCompletion(content, model, finishReason = "stop") {
+function formatChatCompletion(content, model, finishReason = "stop", usage = null) {
+  const resolvedUsage = usage || estimateGeminiWebTokens("", content);
   return {
     id: `chatcmpl-muw-${Date.now()}`,
     object: "chat.completion",
@@ -73,37 +117,54 @@ function formatChatCompletion(content, model, finishReason = "stop") {
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content },
+        message: { role: "assistant", content: content ?? "" },
         finish_reason: finishReason,
         logprobs: null,
       },
     ],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: resolvedUsage,
   };
 }
 
-function formatStreamChunk(content, model, finishReason = null) {
+function formatStreamChunk(
+  content,
+  model,
+  finishReason = null,
+  chunkId = null,
+  created = null,
+  usage = undefined
+) {
   return {
-    id: `chatcmpl-muw-${Date.now()}`,
+    id: chunkId || `chatcmpl-muw-${Date.now()}`,
     object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
+    created: created || Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, delta: content ? { content } : {}, finish_reason: finishReason }],
+    ...(usage ? { usage } : {}),
   };
 }
 
 function errorResponse(status, error, extraHeaders = {}) {
-  return new Response(JSON.stringify({ error }), {
+  const payload =
+    typeof error === "string"
+      ? { error: { message: error, code: status } }
+      : { error };
+  return new Response(JSON.stringify(payload), {
     status,
     headers: { "Content-Type": "application/json", ...extraHeaders },
   });
 }
 
-function resolveMuseCookie(credentials) {
-  const direct = String(credentials?.apiKey ?? "").trim() || String(credentials?.cookie ?? "").trim();
+export function resolveMuseCookie(credentials) {
+  const direct =
+    String(credentials?.apiKey ?? "").trim() || String(credentials?.cookie ?? "").trim();
   const providerSpecificData = credentials?.providerSpecificData;
-  const fallback = providerSpecificData && typeof providerSpecificData === "object" && !Array.isArray(providerSpecificData)
-    ? String(providerSpecificData.cookie ?? "").trim() : "";
+  const fallback =
+    providerSpecificData &&
+    typeof providerSpecificData === "object" &&
+    !Array.isArray(providerSpecificData)
+      ? String(providerSpecificData.cookie ?? "").trim()
+      : "";
   try {
     return normalizeCookieHeaderInput(direct || fallback);
   } catch (error) {
@@ -121,18 +182,58 @@ function statusForError(error) {
   return 500;
 }
 
-async function waitForThreadReady(page) {
-  const deadline = Date.now() + PAGE_READY_TIMEOUT_MS;
+function extractThreadId(threadUrl) {
+  if (!isMuseThreadUrl(threadUrl)) return "";
+  try {
+    const parsed = new URL(threadUrl);
+    const match = /^\/thread\/([^/?#]+)\/?$/.exec(parsed.pathname);
+    return match ? decodeURIComponent(match[1]).trim().slice(0, 64) : "";
+  } catch {
+    return "";
+  }
+}
+
+function sanitizeMuseHeader(val) {
+  return String(val || "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+function buildMuseDiagnosticHeaders(sessionMode, threadUrl = "", toolRepaired = false) {
+  const headers = {
+    "x-9router-muse-session-mode": sanitizeMuseHeader(sessionMode),
+  };
+  const threadId = sanitizeMuseHeader(extractThreadId(threadUrl));
+  if (threadId) {
+    headers["x-9router-muse-thread-id"] = threadId;
+  }
+  if (toolRepaired) {
+    headers["x-9router-muse-tool-repaired"] = "1";
+  }
+  return headers;
+}
+
+function buildDefaultAttachmentPrompt(attachments) {
+  const allImages = attachments.every((att) => {
+    const mime = String(att?.mimeType || "").toLowerCase();
+    const url = String(att?.url || "").toLowerCase();
+    return mime.startsWith("image/") || url.startsWith("data:image/");
+  });
+  return allImages ? "Describe this image." : "Analyze the attached file(s).";
+}
+
+async function waitForThreadReady(page, timeoutMs = PAGE_READY_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
   let state = {};
   while (Date.now() < deadline) {
-    await sleep(250);
-    // A busy page can leave evaluate unanswered while it loads; poll again.
     try {
       state = (await page.evaluate(dom.PAGE_STATE)) || {};
       if (state.ready) return state;
     } catch {
       /* page navigating — poll again */
     }
+    await sleep(200);
   }
   const head = (state.head || "").toLowerCase();
   if (dom.LOGIN_HINTS.some((h) => head.includes(h))) {
@@ -141,21 +242,13 @@ async function waitForThreadReady(page) {
   throw new MuseWebTimeoutError("muse.ai page did not become ready");
 }
 
-async function readChatState(page) {
-  const state = (await page.evaluate(dom.CHAT_STATE)) || {};
-  const tail = state.tail || "";
-  const low = tail.toLowerCase();
-  const hit = dom.QUOTA_HINTS.find((h) => low.includes(h));
-  if (hit) {
-    const i = low.indexOf(hit);
-    const snippet = tail.slice(Math.max(0, i - 120), i + 120).trim().split(/\s+/).join(" ");
-    // The page tail also holds the prompt and the thread-history sidebar, and
-    // matching it cooled down accounts whose images muse.ai went on to deliver.
-    // Only a finished agent reply that says so counts.
-    const reply = state.lastText || "";
-    if (!state.generating && reply.toLowerCase().includes(hit)) {
-      throw new MuseWebQuotaError(`muse.ai reports the account is out of quota: …${snippet}…`);
-    }
+async function readChatState(page, localRequestId = null) {
+  const script = localRequestId ? dom.readChatStateScript(localRequestId) : dom.CHAT_STATE;
+  const state = (await page.evaluate(script)) || {};
+  if (state.rateLimited) {
+    throw new MuseWebQuotaError(
+      `muse.ai reports the account is out of quota: ${state.rateLimitText || "rate limit reached"}`
+    );
   }
   return state;
 }
@@ -179,11 +272,128 @@ async function sendPrompt(page, prompt) {
   }
 }
 
+function defaultExtensionForMime(mimeType) {
+  const clean = String(mimeType || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const map = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "application/pdf": "pdf",
+    "text/plain": "txt",
+    "text/markdown": "md",
+    "text/csv": "csv",
+    "application/json": "json",
+    "text/javascript": "js",
+    "text/x-python": "py",
+  };
+  if (map[clean]) return map[clean];
+  const sub = clean.split("/")[1] || "bin";
+  return sub.replace(/\+.*$/, "").replace(/[^a-z0-9]/g, "").slice(0, 8) || "bin";
+}
+
+async function resolveMuseAttachment(att, index, signal) {
+  if (!att || typeof att !== "object") return null;
+
+  if (Buffer.isBuffer(att.bytes) || att.bytes instanceof Uint8Array) {
+    const buf = Buffer.from(att.bytes);
+    const mime =
+      att.mimeType ||
+      (att.name ? inferMimeTypeFromName(att.name, "text/plain") : "application/octet-stream");
+    const ext = defaultExtensionForMime(mime);
+    const name = att.name || `attachment_${index}.${ext}`;
+    const b64 = buf.toString("base64");
+    const hash = createHash("sha256").update(buf).digest("hex").slice(0, 16);
+    return { b64, mime, name, hash };
+  }
+
+  const rawUrl = String(att.url || "").trim();
+  if (!rawUrl) return null;
+
+  const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(rawUrl);
+  if (dataMatch) {
+    const rawMime = dataMatch[1].trim().toLowerCase();
+    const mime =
+      rawMime === "application/octet-stream" && att.name
+        ? inferMimeTypeFromName(att.name, rawMime)
+        : att.mimeType || rawMime || "application/octet-stream";
+    const ext = defaultExtensionForMime(mime);
+    const name = att.name || `attachment_${index}.${ext}`;
+    const b64 = dataMatch[2].replace(/\s+/g, "");
+    const hash = createHash("sha256").update(b64).digest("hex").slice(0, 16);
+    return { b64, mime, name, hash };
+  }
+
+  if (/^https?:\/\//i.test(rawUrl)) {
+    const fetched = await fetchRemoteAttachment(rawUrl, { signal });
+    if (!fetched?.bytes) return null;
+    const mime = att.mimeType || fetched.mimeType || "application/octet-stream";
+    const ext = defaultExtensionForMime(mime);
+    const name = att.name || fetched.name || `attachment_${index}.${ext}`;
+    const b64 = Buffer.from(fetched.bytes).toString("base64");
+    const hash = createHash("sha256").update(fetched.bytes).digest("hex").slice(0, 16);
+    return { b64, mime, name, hash };
+  }
+
+  return null;
+}
+
+async function attachMuseFiles(
+  page,
+  attachments,
+  { existingHashes = [], deduplicate = false, settleMs = 600, signal } = {}
+) {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return { attachedCount: 0, uploadedHashes: [...existingHashes] };
+  }
+
+  const known = new Set(existingHashes);
+  const nextHashes = [...existingHashes];
+  let attached = 0;
+  let failed = 0;
+  let attempted = 0;
+
+  for (const [idx, att] of attachments.slice(0, MAX_CHAT_ATTACHMENTS).entries()) {
+    const resolved = await resolveMuseAttachment(att, idx + 1, signal).catch(() => null);
+    if (!resolved) {
+      attempted++;
+      failed++;
+      continue;
+    }
+    if (deduplicate && known.has(resolved.hash)) {
+      continue;
+    }
+    attempted++;
+    const res = await page.evaluate(
+      dom.attachFileScript(resolved.b64, resolved.mime, resolved.name)
+    );
+    if (!res?.ok) {
+      throw new MuseWebUpstreamError(`failed to attach file "${resolved.name}": ${res?.err}`);
+    }
+    known.add(resolved.hash);
+    nextHashes.push(resolved.hash);
+    attached++;
+  }
+
+  if (attempted > 0 && !attached && failed > 0) {
+    throw new MuseWebUpstreamError(
+      `could not download or resolve any input attachment (${failed} failed)`
+    );
+  }
+  if (attached > 0 && settleMs > 0) {
+    await sleep(settleMs);
+  }
+  return { attachedCount: attached, uploadedHashes: nextHashes.slice(-32) };
+}
+
 async function resolveImageRef(ref) {
   const dataUri = String(ref).match(/^data:(image\/[^;]+);base64,(.+)$/);
   if (dataUri) return { b64: dataUri[2], mime: dataUri[1] };
   if (/^https?:/i.test(ref)) {
-    // Some hosts (CDNs, wikimedia) reject the default undici UA with 4xx.
     const r = await fetch(ref, {
       headers: {
         "User-Agent":
@@ -204,7 +414,7 @@ async function attachImages(page, images) {
   if (!images?.length) return 0;
   let attached = 0;
   let failed = 0;
-  for (const [idx, ref] of images.slice(0, MAX_CHAT_IMAGES).entries()) {
+  for (const [idx, ref] of images.slice(0, MAX_CHAT_ATTACHMENTS).entries()) {
     const img = await resolveImageRef(ref).catch(() => null);
     if (!img) {
       failed++;
@@ -215,9 +425,6 @@ async function attachImages(page, images) {
     if (!res?.ok) throw new MuseWebUpstreamError(`failed to attach image: ${res?.err}`);
     attached++;
   }
-  // Every ref failed to resolve — the caller asked for images that never
-  // arrived. Fail fast instead of sending a text-only prompt the agent
-  // answers with "which image?" (which burns a multi-minute video turn).
   if (!attached && failed > 0) {
     throw new MuseWebUpstreamError(
       `could not download any input image (${failed} failed — check the URLs)`
@@ -228,60 +435,183 @@ async function attachImages(page, images) {
 }
 
 /**
- * Poll the agent bubble and emit text deltas until the reply is stable.
- *
- * Completion is text-stability based (the stop button sticks): unchanged text
- * for STABLE_POLLS_DONE polls while not generating, or STABLE_POLLS_FORCE
- * polls regardless. `onDelta` (when given) receives each incremental chunk.
+ * Poll the agent bubble with provenance awareness (`localRequestId` / `replyKeys` / `replyVersions`).
+ * - When `hasTools === true`: buffers until `!st.generating && stable >= STABLE_POLLS_DONE`
+ *   (or `STABLE_POLLS_FORCE`) so DOM code-block re-renders never corrupt `<tool>` JSON.
+ * - When `hasTools === false` and `onDelta` is provided: streams monotonic text deltas
+ *   (`text.startsWith(emitted)`).
  */
-async function pollChat({ page, base, signal, onDelta }) {
+async function pollChat({
+  page,
+  base,
+  tab = null,
+  hasTools = false,
+  localRequestId = null,
+  signal,
+  onDelta,
+  pollIntervalMs = POLL_INTERVAL_MS,
+  firstTokenTimeoutMs = FIRST_TOKEN_TIMEOUT_MS,
+  chatTimeoutMs = CHAT_TIMEOUT_MS,
+}) {
   const baseCount = base.agentCount || 0;
   const baseText = base.lastText || "";
+  const baseKeys = new Set(Array.isArray(base.replyKeys) ? base.replyKeys : []);
+  const baseLastVersion =
+    Array.isArray(base.replyVersions) && base.replyVersions.length > 0
+      ? base.replyVersions[base.replyVersions.length - 1]
+      : "";
+  const baseErrorKey = base.errorKey || "";
+
   const started = Date.now();
   let emitted = "";
+  let latestText = "";
   let last = null;
   let stable = 0;
   let gotFirst = false;
 
   while (true) {
-    if (signal?.aborted) throw new Error("Request aborted");
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("Request aborted", "AbortError");
+    }
+    if (tab?.rateLimited) {
+      throw new MuseWebQuotaError("muse.ai API returned HTTP 429 (rate limited)");
+    }
+
     const elapsed = Date.now() - started;
-    if (elapsed > CHAT_TIMEOUT_MS) throw new MuseWebTimeoutError("assistant reply timed out");
-    if (!gotFirst && elapsed > FIRST_TOKEN_TIMEOUT_MS) {
+    if (elapsed > chatTimeoutMs) throw new MuseWebTimeoutError("assistant reply timed out");
+    if (!gotFirst && elapsed > firstTokenTimeoutMs) {
       throw new MuseWebTimeoutError("no first token from assistant");
     }
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(pollIntervalMs);
 
-    const st = await readChatState(page);
+    if (tab?.rateLimited) {
+      throw new MuseWebQuotaError("muse.ai API returned HTTP 429 (rate limited)");
+    }
+
+    const st = await readChatState(page, localRequestId);
+    if (st.error && st.errorKey && st.errorKey !== baseErrorKey) {
+      throw new MuseWebUpstreamError(`muse.ai error alert: ${st.error}`);
+    }
     if (st.approval) {
       await denyApprovals(page);
       continue;
     }
-    const text = st.lastText || "";
-    const isNew = (st.agentCount || 0) > baseCount || (text && text !== baseText);
+
+    let text = "";
+    let isNew = false;
+
+    if (localRequestId && st.localUserFound) {
+      if (st.localReplyBound && st.localReplyText) {
+        isNew = true;
+        text = st.localReplyText;
+      }
+    } else {
+      const lastKey =
+        Array.isArray(st.replyKeys) && st.replyKeys.length > 0
+          ? st.replyKeys[st.replyKeys.length - 1]
+          : "";
+      const lastVersion =
+        Array.isArray(st.replyVersions) && st.replyVersions.length > 0
+          ? st.replyVersions[st.replyVersions.length - 1]
+          : "";
+      const hasNewKey = Boolean(lastKey) && !baseKeys.has(lastKey);
+      const countIncreased = (st.agentCount || 0) > baseCount;
+      const versionAdvanced =
+        Boolean(lastVersion) &&
+        lastVersion !== baseLastVersion &&
+        Boolean(st.replyAfterUser || baseCount === 0);
+
+      if (countIncreased || hasNewKey || (versionAdvanced && (st.lastText || "") !== baseText)) {
+        isNew = Boolean(st.lastText);
+        text = st.lastText || "";
+      }
+    }
+
     if (!isNew || !text) {
       const tail = st.tail || "";
-      if (elapsed > STALL_AFTER_MS && dom.STALL_HINTS.some((h) => tail.includes(h))) {
+      if (
+        elapsed > STALL_AFTER_MS &&
+        (st.connecting || dom.STALL_HINTS.some((h) => tail.includes(h)))
+      ) {
         throw new MuseWebTimeoutError("upstream workspace is stuck connecting");
       }
       continue;
     }
+
     gotFirst = true;
+    latestText = text;
+
     if (text !== last) {
-      const delta = text.startsWith(emitted) ? text.slice(emitted.length) : text;
-      if (delta) {
+      if (!hasTools && onDelta) {
+        if (!emitted) {
+          emitted = text;
+          onDelta(text);
+        } else if (text.startsWith(emitted)) {
+          const delta = text.slice(emitted.length);
+          if (delta) {
+            emitted = text;
+            onDelta(delta);
+          }
+        }
+      } else {
         emitted = text;
-        onDelta?.(delta);
       }
       last = text;
       stable = 0;
     } else {
       stable++;
       if ((!st.generating && stable >= STABLE_POLLS_DONE) || stable >= STABLE_POLLS_FORCE) {
-        return emitted;
+        if (!hasTools && onDelta && latestText.startsWith(emitted) && latestText.length > emitted.length) {
+          const tailDelta = latestText.slice(emitted.length);
+          emitted = latestText;
+          onDelta(tailDelta);
+        }
+        return hasTools ? latestText : emitted || latestText;
       }
     }
   }
+}
+
+async function resolveFinalThreadUrl(page, fallbackThreadUrl = null, settleMs = THREAD_URL_SETTLE_MS) {
+  const readUrl = () => (typeof page?.url === "function" ? page.url() : "");
+  let current = readUrl();
+  if (isMuseThreadUrl(current)) return current;
+  if (settleMs > 0) {
+    const deadline = Date.now() + settleMs;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      current = readUrl();
+      if (isMuseThreadUrl(current)) return current;
+    }
+  }
+  return isMuseThreadUrl(fallbackThreadUrl) ? fallbackThreadUrl : current;
+}
+
+export async function buildMuseToolResponse(
+  responseText,
+  requestedTools,
+  stream,
+  model,
+  cid,
+  created,
+  promptText = ""
+) {
+  const usage = estimateGeminiWebTokens(promptText, responseText);
+  const bufferedJson = new Response(
+    JSON.stringify(formatChatCompletion(responseText, model, "stop", usage)),
+    {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+  return buildToolModeResponse(bufferedJson, requestedTools, stream, {
+    cid,
+    created,
+    model,
+    idSeed: "muw",
+  });
 }
 
 function buildMediaPrompt(prompt, kind, size, duration, hasImage) {
@@ -313,7 +643,6 @@ const MEDIA_HOSTS = [
 ];
 const MEDIA_PATHS = ["/media/", "/download", "/dl/", "/video", "/attachment", "/files/"];
 
-/** Best media URL from a reply bubble, or null if nothing looks like one. */
 function pickMediaUrl(links, kind) {
   const exts = kind === "video" ? VIDEO_EXT : IMAGE_EXT;
   const score = (u) => {
@@ -329,11 +658,6 @@ function pickMediaUrl(links, kind) {
   return cands.length && score(cands[0]) > 0 ? cands[0] : null;
 }
 
-/**
- * Wait for the generated media to land as an inline attachment. Falls back, in
- * order, to asking the agent to attach the file (it often leaves the final
- * file only in its workspace), then to a media link inside the reply bubble.
- */
 async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
   const baseAtts = (base.attachments || []).length;
   let baseCount = base.agentCount || 0;
@@ -363,14 +687,11 @@ async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
     if (fresh.length) return fresh[fresh.length - 1];
 
     busy = Boolean(st.generating) || newAtts.some((a) => (a.tid || "").includes(kind));
-    // An attachment node for this kind is on the page but its (blob) src has
-    // not loaded yet -> media is still finalising, keep waiting.
     if (newAtts.some((a) => (a.tid || "").includes(kind))) {
       textDoneAt = null;
       continue;
     }
-    // No attachment yet. The reply may be genuinely text-only (a refusal), or
-    // the attachment may simply lag the completion sentence.
+
     const text = st.lastText || "";
     if ((st.agentCount || 0) > baseCount && text && !st.generating) {
       if (textDoneAt === null) {
@@ -403,7 +724,9 @@ async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
       textDoneAt = null;
     }
   }
-  if (busy) log?.warn?.("MUSE-WEB", `${kind} still generating after ${Math.round(elapsed / 1000)}s; giving up`);
+  if (busy) {
+    log?.warn?.("MUSE-WEB", `${kind} still generating after ${Math.round(elapsed / 1000)}s; giving up`);
+  }
   throw new MuseWebTimeoutError(`${kind} generation timed out`);
 }
 
@@ -424,8 +747,7 @@ export class MuseWebExecutor extends BaseExecutor {
 
   /**
    * testConnection — validates the cookie format without a network call or a
-   * browser launch. hatch_sess is the only long-lived identifying cookie (the
-   * others rotate via /api/session), so it must be present.
+   * browser launch. hatch_sess is the long-lived identifying cookie.
    */
   async testConnection(credentials) {
     try {
@@ -441,12 +763,17 @@ export class MuseWebExecutor extends BaseExecutor {
   /**
    * Renew the session over plain HTTP, acquire the pooled browser context
    * seeded with the rotated cookies, and open a ready /thread/new page.
+   * Retained for 100% backward compatibility with `generateMedia` and existing tests.
    */
-  async _openThreadPage(credentials, { signal, log }) {
+  async _openThreadPage(credentials, { signal, log, proxyOptions, onCookieRotated } = {}) {
     const rawCookie = resolveMuseCookie(credentials);
     if (!rawCookie) throw new MuseWebAuthError("Missing muse.ai cookies");
 
-    const session = await renewSession(rawCookie, { signal });
+    const session = await renewSession(rawCookie, {
+      signal,
+      proxyOptions,
+      onCookieRotated,
+    });
     log?.debug?.(
       "MUSE-WEB",
       `session renewed (status=${session.meta.session_status ?? "?"}, vm=${session.meta.vm_state ?? "?"})`
@@ -459,10 +786,8 @@ export class MuseWebExecutor extends BaseExecutor {
       cookieString: session.cookieHeader,
       ...(executablePath ? { executablePath } : {}),
     });
-    // Re-seed the pooled context with the freshly rotated cookies every
-    // request; seeding at creation alone would go stale as muse.ai rotates.
     try {
-      await pooled.context.addCookies(toMuseCookies(session.cookieHeader));
+      await pooled.context.addCookies(toMuseCookies(session.cookieHeader, session.cookieExpires));
     } catch {
       await releaseBrowserContext(key);
       pooled = await acquireBrowserContext(key, {
@@ -473,137 +798,686 @@ export class MuseWebExecutor extends BaseExecutor {
     }
 
     const page = await pooled.context.newPage();
-    await page.goto(NEW_THREAD_URL, { waitUntil: "domcontentloaded", timeout: PAGE_READY_TIMEOUT_MS });
+    await page.goto(NEW_THREAD_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: PAGE_READY_TIMEOUT_MS,
+    });
     await waitForThreadReady(page);
     return { key, page };
   }
 
-  async execute({ model, body, stream, credentials, signal, log }) {
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    providerSessionId,
+    explicitSessionId,
+    signal,
+    log,
+    proxyOptions,
+  }) {
     const requestBody = body || {};
-    const messages = requestBody.messages || [];
-    const modelId = model || DEFAULT_MODEL_ID;
+    const modelId =
+      String(model || requestBody.model || DEFAULT_MODEL_ID)
+        .replace(/^muse-web\//i, "")
+        .replace(/^mu\//i, "")
+        .trim() || DEFAULT_MODEL_ID;
 
-    // The muse.ai Hatch agent only uses its own built-in tools (web search,
-    // image generation) and explicitly ignores prompt-level tool contracts —
-    // verified live: it answers around them instead of emitting calls. Fail
-    // fast with a clean 400 rather than a doomed emulation.
-    const requestedTools = requestBody.tools;
-    const requestedFunctions = requestBody.functions;
-    if (requestedTools != null && (!Array.isArray(requestedTools) || requestedTools.length > 0)) {
+    let rawCookie = "";
+    try {
+      rawCookie = resolveMuseCookie(credentials);
+    } catch (authErr) {
       return {
-        response: errorResponse(400, "Muse Web does not support OpenAI function tools"),
+        response: errorResponse(401, authErr.message || "Invalid muse.ai cookies"),
         url: "https://muse.ai",
-        headers: {},
-        transformedBody: body,
-      };
-    }
-    if (requestedFunctions != null && (!Array.isArray(requestedFunctions) || requestedFunctions.length > 0)) {
-      return {
-        response: errorResponse(400, "Muse Web does not support legacy function tools"),
-        url: "https://muse.ai",
-        headers: {},
-        transformedBody: body,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
       };
     }
 
-    const { text: flatPrompt, images } = flattenMessages(messages);
+    if (!rawCookie || !parseCookiePairs(rawCookie).some((p) => p.name === "hatch_sess" && p.value)) {
+      return {
+        response: errorResponse(401, "Missing muse.ai hatch_sess cookie"),
+        url: "https://muse.ai",
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
+      };
+    }
 
-    if (!flatPrompt) {
+    if (requestBody.tools != null && !Array.isArray(requestBody.tools)) {
+      return {
+        response: errorResponse(400, "Invalid tools parameter: expected an array"),
+        url: "https://muse.ai",
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
+      };
+    }
+    if (requestBody.functions != null && !Array.isArray(requestBody.functions)) {
+      return {
+        response: errorResponse(400, "Invalid functions parameter: expected an array"),
+        url: "https://muse.ai",
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
+      };
+    }
+
+    const normalizedBody =
+      !requestBody.tools && Array.isArray(requestBody.functions) && requestBody.functions.length > 0
+        ? {
+            ...requestBody,
+            tools: requestBody.functions.map((fn) => ({ type: "function", function: fn })),
+          }
+        : requestBody;
+
+    const messages = Array.isArray(normalizedBody.messages) ? normalizedBody.messages : [];
+    const hasUserMessage = messages.some(
+      (m) =>
+        m?.role === "user" &&
+        (extractMuseMessageText(m.content).trim().length > 0 ||
+          extractAttachmentsFromMessages([m]).length > 0)
+    );
+
+    if (!hasUserMessage) {
       return {
         response: errorResponse(400, "No user message found"),
         url: "https://muse.ai",
-        headers: {},
-        transformedBody: body,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
       };
     }
 
-    let page = null;
-    const onAbort = () => {
-      page?.close().catch(() => {});
+    const connectionId = credentials?.connectionId || null;
+    const accountKey = resolveMuseAccountKey(connectionId, rawCookie);
+
+    // Never fall back to account-wide `deriveSessionId(connectionId)`
+    const sessionKey =
+      explicitSessionId !== undefined
+        ? explicitSessionId || requestBody.session_id || requestBody.conversation_id || null
+        : providerSessionId || requestBody.session_id || requestBody.conversation_id || null;
+    const hasExplicitSessionKey = Boolean(sessionKey);
+
+    let latestCookieHeader = rawCookie;
+    const onCookieRotated = async (updatedCookieHeader) => {
+      if (!updatedCookieHeader || updatedCookieHeader === latestCookieHeader) return;
+      latestCookieHeader = updatedCookieHeader;
+      if (!connectionId) return;
+      try {
+        const { updateProviderConnection } = await import("@/lib/localDb");
+        await updateProviderConnection(connectionId, {
+          apiKey: updatedCookieHeader,
+          testStatus: "active",
+          lastError: null,
+        });
+      } catch {
+        /* fail-open when DB is unavailable */
+      }
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const nonSystemMessages = getNonSystemMessages(messages);
+    const systemHash = computeSystemFingerprint(messages);
+    const toolsHash = computeToolsFingerprint(normalizedBody.tools);
+    const multiTurn = isMultiTurnBody(requestBody);
+    const hasRequestedTools =
+      Array.isArray(normalizedBody.tools) && normalizedBody.tools.length > 0;
+
+    const pollIntervalMs = requestBody._pollIntervalMs ?? POLL_INTERVAL_MS;
+    const firstTokenTimeoutMs = requestBody._firstTokenTimeoutMs ?? FIRST_TOKEN_TIMEOUT_MS;
+    const chatTimeoutMs = requestBody._chatTimeoutMs ?? CHAT_TIMEOUT_MS;
+    const threadUrlSettleMs = requestBody._threadUrlSettleMs ?? THREAD_URL_SETTLE_MS;
+    const attachSettleMs = requestBody._attachSettleMs ?? 600;
+    const readyTimeoutMs = requestBody._readyTimeoutMs ?? PAGE_READY_TIMEOUT_MS;
+
+    const buildTurnPlan = (forceFull = false) => {
+      const explicitThreadUrl =
+        !forceFull && isMuseThreadUrl(requestBody.thread_url) ? requestBody.thread_url : null;
+      const savedConversation = !forceFull
+        ? explicitThreadUrl
+          ? { threadUrl: explicitThreadUrl, turnIndex: 1, uploadedMediaHashes: [] }
+          : getMuseConversationState(sessionKey, connectionId, requestBody)
+        : null;
+
+      let sessionMode = "full";
+      let activeConversation = null;
+      let prompt = "";
+      let turnAttachments = [];
+      let hasTools = false;
+      let requestedTools = normalizedBody.tools;
+      let activeToolNonce = "";
+      let localRequestId = "";
+
+      if (
+        !forceFull &&
+        (explicitThreadUrl || (savedConversation && hasExplicitSessionKey && !multiTurn))
+      ) {
+        sessionMode = "stateful";
+        activeConversation = savedConversation;
+        if (hasRequestedTools && savedConversation?.toolNonce) {
+          setToolNonce(normalizedBody.tools, savedConversation.toolNonce);
+        }
+        hasTools = hasRequestedTools;
+        activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+        localRequestId = hasTools ? `muw-${crypto.randomUUID().slice(0, 8)}` : "";
+        turnAttachments = extractAttachmentsFromMessages(nonSystemMessages);
+
+        if (
+          !explicitThreadUrl &&
+          savedConversation?.systemHash === systemHash &&
+          savedConversation?.toolsHash === toolsHash &&
+          nonSystemMessages.length > 0
+        ) {
+          let baseUserMsg = nonSystemMessages;
+          if (!extractMuseMessageText(nonSystemMessages[0]?.content) && turnAttachments.length > 0) {
+            baseUserMsg = [
+              {
+                ...nonSystemMessages[0],
+                content: buildDefaultAttachmentPrompt(turnAttachments),
+              },
+            ];
+          }
+          prompt = buildMuseDeltaPrompt(baseUserMsg, {
+            hasTools,
+            toolNonce: activeToolNonce,
+            requestedTools,
+            localRequestId,
+          });
+        } else {
+          const prepared = prepareToolMessages(normalizedBody, messages);
+          hasTools = prepared.hasTools;
+          requestedTools = prepared.requestedTools;
+          activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+          prompt = hasTools
+            ? buildMuseToolPrompt(prepared.effectiveMessages, {
+                toolNonce: activeToolNonce,
+                localRequestId,
+              })
+            : buildMusePrompt(messages, { localRequestId });
+        }
+      } else if (!forceFull && savedConversation && multiTurn) {
+        const sentCount = savedConversation.sentNonSystemCount;
+        const hasValidPrefixCount =
+          Number.isInteger(sentCount) &&
+          sentCount > 0 &&
+          nonSystemMessages.length > sentCount;
+
+        let prefixMatches = false;
+        if (hasValidPrefixCount) {
+          const prefixSlice = nonSystemMessages.slice(0, sentCount);
+          const prefixMatchesExact =
+            computeMessagesFingerprint(prefixSlice) === savedConversation.sentNonSystemHash;
+          const prefixMatchesSkeleton =
+            Boolean(savedConversation.sentSkeletonHash) &&
+            computeConversationSkeletonFingerprint(prefixSlice) ===
+              savedConversation.sentSkeletonHash;
+          prefixMatches = prefixMatchesExact || prefixMatchesSkeleton;
+        }
+
+        const canDelta =
+          savedConversation.systemHash === systemHash &&
+          savedConversation.toolsHash === toolsHash &&
+          prefixMatches;
+
+        if (canDelta) {
+          const deltaStart =
+            nonSystemMessages[sentCount]?.role === "assistant" ||
+            nonSystemMessages[sentCount]?.role === "model"
+              ? sentCount + 1
+              : sentCount;
+          const deltaMessages = nonSystemMessages.slice(deltaStart);
+          const hasIntermediateAssistant = deltaMessages.some(
+            (m) => m?.role === "assistant" || m?.role === "model"
+          );
+
+          if (deltaMessages.length > 0 && !hasIntermediateAssistant) {
+            sessionMode = "delta";
+            activeConversation = savedConversation;
+            hasTools = hasRequestedTools;
+            if (hasTools && savedConversation.toolNonce) {
+              setToolNonce(normalizedBody.tools, savedConversation.toolNonce);
+            }
+            activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+            localRequestId = hasTools ? `muw-${crypto.randomUUID().slice(0, 8)}` : "";
+            turnAttachments = extractAttachmentsFromMessages(deltaMessages);
+
+            const nextTurnIndex = (savedConversation.turnIndex || 0) + 1;
+            const goalAnchor =
+              nextTurnIndex > 0 && nextTurnIndex % PERIODIC_ANCHOR_INTERVAL === 0
+                ? extractSessionGoalSummary(messages, 160)
+                : "";
+
+            let effectiveDelta = deltaMessages;
+            const rawDeltaText = deltaMessages
+              .map((m) => extractMuseMessageText(m?.content))
+              .join("")
+              .trim();
+            if (!rawDeltaText && turnAttachments.length > 0 && deltaMessages[0]?.role === "user") {
+              effectiveDelta = [
+                {
+                  ...deltaMessages[0],
+                  content: buildDefaultAttachmentPrompt(turnAttachments),
+                },
+                ...deltaMessages.slice(1),
+              ];
+            }
+
+            prompt = buildMuseDeltaPrompt(effectiveDelta, {
+              hasTools,
+              toolNonce: activeToolNonce,
+              requestedTools,
+              goalAnchor,
+              localRequestId,
+            });
+          }
+        }
+      }
+
+      if (sessionMode === "full") {
+        activeConversation = null;
+        if (forceFull && hasRequestedTools) {
+          setToolNonce(normalizedBody.tools, Math.random().toString(36).slice(2, 10));
+        }
+        const handoffMessages = multiTurn ? compactHandoffMessages(messages).messages : messages;
+        const taskAnchor = multiTurn ? buildActiveTaskAnchor(messages) : "";
+        const prepared = prepareToolMessages(normalizedBody, handoffMessages);
+        hasTools = prepared.hasTools;
+        requestedTools = prepared.requestedTools;
+        activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+        localRequestId = hasTools ? `muw-${crypto.randomUUID().slice(0, 8)}` : "";
+        turnAttachments = extractAttachmentsFromMessages(messages).slice(-MAX_CHAT_ATTACHMENTS);
+        prompt = hasTools
+          ? buildMuseToolPrompt(prepared.effectiveMessages, {
+              toolNonce: activeToolNonce,
+              taskAnchor,
+              localRequestId,
+            })
+          : buildMusePrompt(handoffMessages, { taskAnchor, localRequestId });
+      }
+
+      if (!prompt && turnAttachments.length > 0) {
+        prompt = buildDefaultAttachmentPrompt(turnAttachments);
+      }
+
+      return {
+        sessionMode,
+        activeConversation,
+        prompt,
+        turnAttachments,
+        hasTools,
+        requestedTools,
+        activeToolNonce,
+        localRequestId,
+      };
+    };
+
+    let releaseLease = null;
+    let activeTab = null;
+    let ownershipMovedToStream = false;
+
+    const cleanupOnFailure = async () => {
+      if (activeTab) {
+        const tabToClose = activeTab;
+        activeTab = null;
+        await releaseMuseTab(accountKey, tabToClose, { reusable: false });
+      }
+      if (releaseLease) {
+        const rel = releaseLease;
+        releaseLease = null;
+        rel();
+      }
+    };
 
     try {
-      // Setup phase runs eagerly so auth/ready failures return a real HTTP
-      // status instead of a stream that errors on first read.
-      const opened = await this._openThreadPage(credentials, { signal, log });
-      page = opened.page;
+      releaseLease = await acquireAccountLease(accountKey, signal);
 
-      const base = await readChatState(page);
-      await attachImages(page, images);
-      await sendPrompt(page, flatPrompt);
+      let plan = buildTurnPlan(false);
+      try {
+        const acquired = await acquireMuseTab({
+          accountKey,
+          rawCookie: latestCookieHeader,
+          targetUrl: plan.activeConversation?.threadUrl || NEW_THREAD_URL,
+          proxyOptions,
+          onCookieRotated,
+          navTimeoutMs: readyTimeoutMs,
+          waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
+          signal,
+          log,
+        });
+        activeTab = acquired.tab;
+      } catch (openErr) {
+        // Self-healing Delta -> Full fallback when a saved thread URL was deleted or invalidated
+        if (
+          plan.sessionMode !== "full" &&
+          !(openErr instanceof MuseWebAuthError) &&
+          !signal?.aborted &&
+          !isMissingBrowserExecutable(openErr?.message || "")
+        ) {
+          clearMuseConnectionConversationState(sessionKey, connectionId, requestBody);
+          plan = buildTurnPlan(true);
+          const acquiredFull = await acquireMuseTab({
+            accountKey,
+            rawCookie: latestCookieHeader,
+            targetUrl: NEW_THREAD_URL,
+            proxyOptions,
+            onCookieRotated,
+            navTimeoutMs: readyTimeoutMs,
+            waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
+            signal,
+            log,
+          });
+          activeTab = acquiredFull.tab;
+        } else {
+          throw openErr;
+        }
+      }
 
-      const closePage = async () => {
-        signal?.removeEventListener("abort", onAbort);
-        await page?.close().catch(() => {});
+      const {
+        sessionMode,
+        activeConversation,
+        prompt,
+        turnAttachments,
+        hasTools,
+        requestedTools,
+        activeToolNonce,
+        localRequestId,
+      } = plan;
+
+      const page = activeTab.page;
+      const base = await readChatState(page, localRequestId);
+      const { uploadedHashes } = await attachMuseFiles(page, turnAttachments, {
+        existingHashes: activeConversation?.uploadedMediaHashes || [],
+        deduplicate: sessionMode === "delta",
+        settleMs: attachSettleMs,
+        signal,
+      });
+      await sendPrompt(page, prompt);
+
+      const persistThreadState = (finalThreadUrl) => {
+        if (!isMuseThreadUrl(finalThreadUrl)) return;
+        saveMuseConversationState(sessionKey, {
+          connectionId,
+          threadUrl: finalThreadUrl,
+          turnIndex: (activeConversation?.turnIndex || 0) + 1,
+          sentNonSystemCount: nonSystemMessages.length,
+          sentNonSystemHash: computeMessagesFingerprint(nonSystemMessages),
+          sentSkeletonHash: computeConversationSkeletonFingerprint(nonSystemMessages),
+          systemHash,
+          toolsHash,
+          toolNonce: activeToolNonce || null,
+          uploadedMediaHashes: uploadedHashes,
+          fallbackBody: requestBody,
+        });
       };
 
+      const safeTransformedBody = {
+        model: modelId,
+        sessionMode,
+        hasConversation: Boolean(activeConversation?.threadUrl),
+        attachmentCount: turnAttachments.length,
+        hasTools,
+      };
+
+      // 1. Tool-calling mode (buffers reply, runs 1x Auto-Repair on broken <tool> JSON, formats tool_calls)
+      if (hasTools) {
+        let fullText = await pollChat({
+          page,
+          base,
+          tab: activeTab,
+          hasTools: true,
+          localRequestId,
+          signal,
+          pollIntervalMs,
+          firstTokenTimeoutMs,
+          chatTimeoutMs,
+        });
+
+        let toolRepaired = false;
+        if (
+          requestBody.tool_repair !== false &&
+          hasMalformedToolBlock(fullText, requestedTools) &&
+          !signal?.aborted
+        ) {
+          try {
+            const repairReqId = `muw-rep-${crypto.randomUUID().slice(0, 8)}`;
+            const nonceClause = activeToolNonce ? `, "_nonce": "${activeToolNonce}"` : "";
+            const repairPrompt = `Your previous <tool> block had invalid or truncated JSON and could not be parsed. Re-emit ONLY the valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) in plain text without code fences and nothing else.\n\n[Request-ID: ${repairReqId}]`;
+            const repairBase = await readChatState(page, repairReqId);
+            await sendPrompt(page, repairPrompt);
+            const repairedText = await pollChat({
+              page,
+              base: repairBase,
+              tab: activeTab,
+              hasTools: true,
+              localRequestId: repairReqId,
+              signal,
+              pollIntervalMs,
+              firstTokenTimeoutMs,
+              chatTimeoutMs,
+            });
+            const parsedRepair = parseToolCallsFromText(repairedText, "probe", requestedTools);
+            if (Array.isArray(parsedRepair.toolCalls) && parsedRepair.toolCalls.length > 0) {
+              fullText = repairedText;
+              toolRepaired = true;
+            }
+          } catch (repairErr) {
+            log?.warn?.(
+              "MUSE-WEB",
+              `Tool JSON auto-repair skipped after error: ${repairErr?.message || repairErr}`
+            );
+          }
+        }
+
+        const finalThreadUrl = await resolveFinalThreadUrl(
+          page,
+          activeConversation?.threadUrl,
+          threadUrlSettleMs
+        );
+        persistThreadState(finalThreadUrl);
+
+        const finishedTab = activeTab;
+        activeTab = null;
+        await releaseMuseTab(accountKey, finishedTab, {
+          reusable: true,
+          onCookieRotated,
+        });
+        const rel = releaseLease;
+        releaseLease = null;
+        rel?.();
+
+        const cid = `chatcmpl-muw-${crypto.randomUUID().slice(0, 12)}`;
+        const created = Math.floor(Date.now() / 1000);
+        const toolResponse = await buildMuseToolResponse(
+          fullText,
+          requestedTools,
+          Boolean(stream),
+          modelId,
+          cid,
+          created,
+          prompt
+        );
+        const diagHeaders = buildMuseDiagnosticHeaders(sessionMode, finalThreadUrl, toolRepaired);
+        for (const [k, v] of Object.entries(diagHeaders)) {
+          toolResponse.headers.set(k, v);
+        }
+
+        return {
+          response: toolResponse,
+          url: isMuseThreadUrl(finalThreadUrl) ? finalThreadUrl : "https://muse.ai",
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: safeTransformedBody,
+        };
+      }
+
+      // 2. Streaming plain-text mode
       if (stream) {
+        const streamTab = activeTab;
+        const streamReleaseLease = releaseLease;
+        activeTab = null;
+        releaseLease = null;
+        ownershipMovedToStream = true;
+
+        const chunkId = `chatcmpl-muw-${crypto.randomUUID().slice(0, 12)}`;
+        const created = Math.floor(Date.now() / 1000);
         const encoder = new TextEncoder();
-        const streamPage = page;
-        page = null; // ownership moves into the stream
+        const initialDiagHeaders = buildMuseDiagnosticHeaders(
+          sessionMode,
+          activeConversation?.threadUrl || "",
+          false
+        );
+
+        let streamSettled = false;
+        const finalizeStreamResources = async (reusable) => {
+          if (streamSettled) return;
+          streamSettled = true;
+          signal?.removeEventListener("abort", onStreamAbort);
+          await releaseMuseTab(accountKey, streamTab, {
+            reusable,
+            onCookieRotated: reusable ? onCookieRotated : null,
+          });
+          streamReleaseLease?.();
+        };
+
+        const onStreamAbort = () => {
+          void finalizeStreamResources(false);
+        };
+        signal?.addEventListener("abort", onStreamAbort, { once: true });
+
         const readable = new ReadableStream(
           {
             async start(controller) {
+              let streamedText = "";
+              let ok = false;
               try {
                 await pollChat({
-                  page: streamPage,
+                  page: streamTab.page,
                   base,
+                  tab: streamTab,
+                  hasTools: false,
+                  localRequestId: null,
                   signal,
+                  pollIntervalMs,
+                  firstTokenTimeoutMs,
+                  chatTimeoutMs,
                   onDelta: (delta) => {
+                    streamedText += delta;
                     controller.enqueue(
-                      encoder.encode(`data: ${JSON.stringify(formatStreamChunk(delta, modelId))}\n\n`)
+                      encoder.encode(
+                        `data: ${JSON.stringify(
+                          formatStreamChunk(delta, modelId, null, chunkId, created)
+                        )}\n\n`
+                      )
                     );
                   },
                 });
+                const finalThreadUrl = await resolveFinalThreadUrl(
+                  streamTab.page,
+                  activeConversation?.threadUrl,
+                  threadUrlSettleMs
+                );
+                persistThreadState(finalThreadUrl);
+
+                const usage = estimateGeminiWebTokens(prompt, streamedText);
                 controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify(formatStreamChunk("", modelId, "stop"))}\n\n`)
+                  encoder.encode(
+                    `data: ${JSON.stringify(
+                      formatStreamChunk("", modelId, "stop", chunkId, created, usage)
+                    )}\n\n`
+                  )
                 );
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
+                ok = true;
               } catch (error) {
                 controller.enqueue(
                   encoder.encode(
-                    `data: ${JSON.stringify({ error: { message: error.message || "muse-web stream failed" } })}\n\n`
+                    `data: ${JSON.stringify({
+                      error: { message: error.message || "muse-web stream failed" },
+                    })}\n\n`
                   )
                 );
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
               } finally {
-                signal?.removeEventListener("abort", onAbort);
-                await streamPage.close().catch(() => {});
+                await finalizeStreamResources(ok && !signal?.aborted);
               }
+            },
+            async cancel() {
+              await finalizeStreamResources(false);
             },
           },
           { highWaterMark: 16384 }
         );
+
         return {
-          response: new Response(readable, { status: 200, headers: { ...SSE_HEADERS_NO_BUFFER } }),
-          url: "https://muse.ai",
-          headers: {},
-          transformedBody: body,
+          response: new Response(readable, {
+            status: 200,
+            headers: {
+              ...SSE_HEADERS_NO_BUFFER,
+              ...initialDiagHeaders,
+            },
+          }),
+          url: activeConversation?.threadUrl || "https://muse.ai",
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: safeTransformedBody,
         };
       }
 
-      const responseText = await pollChat({ page, base, signal });
-      await closePage();
+      // 3. Non-streaming JSON mode
+      const responseText = await pollChat({
+        page,
+        base,
+        tab: activeTab,
+        hasTools: false,
+        localRequestId: null,
+        signal,
+        pollIntervalMs,
+        firstTokenTimeoutMs,
+        chatTimeoutMs,
+      });
+
+      const finalThreadUrl = await resolveFinalThreadUrl(
+        page,
+        activeConversation?.threadUrl,
+        threadUrlSettleMs
+      );
+      persistThreadState(finalThreadUrl);
+
+      const finishedTab = activeTab;
+      activeTab = null;
+      await releaseMuseTab(accountKey, finishedTab, {
+        reusable: true,
+        onCookieRotated,
+      });
+      const rel = releaseLease;
+      releaseLease = null;
+      rel?.();
+
+      const usage = estimateGeminiWebTokens(prompt, responseText);
+      const diagHeaders = buildMuseDiagnosticHeaders(sessionMode, finalThreadUrl, false);
+
       return {
-        response: new Response(JSON.stringify(formatChatCompletion(responseText, modelId)), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-        url: "https://muse.ai",
-        headers: {},
-        transformedBody: body,
+        response: new Response(
+          JSON.stringify(formatChatCompletion(responseText, modelId, "stop", usage)),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              ...diagHeaders,
+            },
+          }
+        ),
+        url: isMuseThreadUrl(finalThreadUrl) ? finalThreadUrl : "https://muse.ai",
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: safeTransformedBody,
       };
     } catch (error) {
-      signal?.removeEventListener("abort", onAbort);
-      await page?.close().catch(() => {});
-      const message = error instanceof Error ? error.message : "Unknown error";
+      if (!ownershipMovedToStream) {
+        await cleanupOnFailure();
+      }
+      if (error?.name === "AbortError" || signal?.aborted) {
+        throw error;
+      }
 
-      // A missing Playwright browser is a host/config problem, not a transient
-      // upstream fault. Actionable error + cooldown hint so accountFallback
-      // applies a short cooldown instead of looping on a retryable 500.
+      const message = error instanceof Error ? error.message : "Unknown error";
       if (isMissingBrowserExecutable(message)) {
         return {
           response: errorResponse(
@@ -612,29 +1486,28 @@ export class MuseWebExecutor extends BaseExecutor {
               "or CHROME_PATH to an existing Chrome, or run `npx playwright-core install chromium`."
           ),
           url: "https://muse.ai",
-          headers: {},
-          transformedBody: body,
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: { model: modelId },
         };
       }
-      // DOM/selector timeouts are terminal — muse.ai shipped a UI change or the
-      // session is so stale the page is somewhere else entirely. 400 keeps the
-      // fallback layer from retrying it as a transient 5xx.
       if (
         error instanceof Error &&
-        (error.name === "TimeoutError" || message.includes("waitForSelector") || message.includes("actionability"))
+        (error.name === "TimeoutError" ||
+          message.includes("waitForSelector") ||
+          message.includes("actionability"))
       ) {
         return {
           response: errorResponse(400, message),
           url: "https://muse.ai",
-          headers: {},
-          transformedBody: body,
+          headers: MASKED_LOG_HEADERS,
+          transformedBody: { model: modelId },
         };
       }
       return {
         response: errorResponse(statusForError(error), message),
         url: "https://muse.ai",
-        headers: {},
-        transformedBody: body,
+        headers: MASKED_LOG_HEADERS,
+        transformedBody: { model: modelId },
       };
     }
   }
