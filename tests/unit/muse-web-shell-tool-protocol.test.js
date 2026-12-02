@@ -234,6 +234,13 @@ describe("muse-web shell tool protocol", () => {
       expect(out.endsWith("Set-Content -Path 'I:\\tmp\\vi.txt' -Value 'chào Việt'")).toBe(true);
     });
 
+    it("forces Get-Content to UTF-8 so a no-BOM file is not read as ANSI mojibake", () => {
+      // With only the stdout fix, Get-Content decoded a UTF-8 no-BOM file as ANSI and
+      // produced "Nhiệm" -> "Nhiá»‡m". The read default is what prevents that.
+      const out = withShellEncoding("Get-Content -Path 'I:\\tmp\\agent.md' -Raw");
+      expect(out).toContain("$PSDefaultParameterValues['Get-Content:Encoding']='utf8'");
+    });
+
     it("is idempotent and skips commands that already set the encoding", () => {
       const once = withShellEncoding("Get-Content 'a.txt'");
       expect(withShellEncoding(once)).toBe(once);

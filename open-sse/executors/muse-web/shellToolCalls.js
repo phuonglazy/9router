@@ -188,28 +188,35 @@ export function looksLikeRefusedPlan(text, requestedTools) {
   return MUSE_REFUSAL_RE.test(text);
 }
 
-// Windows PowerShell 5.1 writes stdout in the console code page (1258 on this machine,
-// i.e. ANSI Vietnamese), while every client decodes a child process' output as UTF-8.
-// The result is not a display glitch: "chào" leaves PowerShell as `ch\xE0o` and the
-// client renders `ch\uFFFDo`, so the byte is gone before any JSON is produced. Verified
-// on this host: `Get-Content -Raw` -> "ch\uFFFDo", with the preamble below -> "chào".
-// The preamble has to be part of the command text because the loss happens inside the
-// client's own process spawn, well before any 9router code sees the result.
+// Windows PowerShell 5.1 misencodes text in three separate places, so one flag is not
+// enough. All three were measured on this host:
 //
-// The same trap destroys writes: `Set-Content -Value 'chào Việt'` with no `-Encoding`
-// stores the ANSI bytes `63 68 E0 6F` on disk (`ch\xE0o Vi\x3Ft`), so the corruption
-// outlives the turn. Appending `-Encoding UTF8` to the command text is not safe (it
-// lands on the wrong command after a `;` or a pipe — measured: `... | Out-Null -Encoding
-// UTF8` throws ParameterBindingException), so the write cmdlets get a scoped default
-// instead. It is deliberately NOT `'*:Encoding'`: that also changes how Get-Content
-// decodes existing non-UTF8 files and would corrupt legacy reads.
+// 1. stdout. PowerShell writes child output in the console code page, while every client
+//    decodes it as UTF-8. "chào" leaves as `ch\xE0o` and arrives as `ch\uFFFDo`, and when
+//    the code page is OEM (437) every accented char becomes '?' instead — that is exactly
+//    the "# VAI TR?" / "B?n l?m vi?c" shape in a tool result. Damage happens inside the
+//    client's own spawn, before 9router sees anything, so it must ride on the command.
+// 2. writes. `Set-Content -Value 'chào Việt'` with no `-Encoding` stores ANSI bytes
+//    (`63 68 E0 6F`, or literal `3F` on an OEM page), so the corruption outlives the turn
+//    and lands on disk.
+// 3. reads. After (1) is fixed, `Get-Content` still decodes a UTF-8 file WITHOUT a BOM
+//    using the ANSI page and yields mojibake (`Nhiá»‡m vá»¥`). Measured: fixing only (1)
+//    turns clean reads into mojibake.
+//
+// Appending `-Encoding UTF8` to the command text is not safe (it lands on the wrong
+// command after a `;` or a pipe — `... | Out-Null -Encoding UTF8` throws
+// ParameterBindingException), so defaults are scoped per cmdlet instead of `'*:Encoding'`.
+// `Get-Content` is included: it fixes the no-BOM case, still honours a BOM, and still
+// reads UTF-16 correctly. A non-UTF8 legacy file is the one case it cannot detect, and
+// guessing there would break worse than the current behaviour.
 const PS_OUTPUT_ENCODING = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8";
 const PS_ENCODING_PREAMBLE =
   `${PS_OUTPUT_ENCODING};` +
   "$OutputEncoding=[Console]::OutputEncoding;" +
   "$PSDefaultParameterValues['Set-Content:Encoding']='utf8';" +
   "$PSDefaultParameterValues['Add-Content:Encoding']='utf8';" +
-  "$PSDefaultParameterValues['Out-File:Encoding']='utf8';";
+  "$PSDefaultParameterValues['Out-File:Encoding']='utf8';" +
+  "$PSDefaultParameterValues['Get-Content:Encoding']='utf8';";
 
 // Keep the preamble out of shells it would break: it is PowerShell syntax, so a cmd.exe
 // batch body or a POSIX script would fail on it and never reach the real command.
