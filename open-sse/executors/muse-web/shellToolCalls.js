@@ -188,6 +188,86 @@ export function looksLikeRefusedPlan(text, requestedTools) {
   return MUSE_REFUSAL_RE.test(text);
 }
 
+// Windows PowerShell 5.1 writes stdout in the console code page (1258 on this machine,
+// i.e. ANSI Vietnamese), while every client decodes a child process' output as UTF-8.
+// The result is not a display glitch: "chào" leaves PowerShell as `ch\xE0o` and the
+// client renders `ch\uFFFDo`, so the byte is gone before any JSON is produced. Verified
+// on this host: `Get-Content -Raw` -> "ch\uFFFDo", with the preamble below -> "chào".
+// The preamble has to be part of the command text because the loss happens inside the
+// client's own process spawn, well before any 9router code sees the result.
+//
+// The same trap destroys writes: `Set-Content -Value 'chào Việt'` with no `-Encoding`
+// stores the ANSI bytes `63 68 E0 6F` on disk (`ch\xE0o Vi\x3Ft`), so the corruption
+// outlives the turn. Appending `-Encoding UTF8` to the command text is not safe (it
+// lands on the wrong command after a `;` or a pipe — measured: `... | Out-Null -Encoding
+// UTF8` throws ParameterBindingException), so the write cmdlets get a scoped default
+// instead. It is deliberately NOT `'*:Encoding'`: that also changes how Get-Content
+// decodes existing non-UTF8 files and would corrupt legacy reads.
+const PS_OUTPUT_ENCODING = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8";
+const PS_ENCODING_PREAMBLE =
+  `${PS_OUTPUT_ENCODING};` +
+  "$OutputEncoding=[Console]::OutputEncoding;" +
+  "$PSDefaultParameterValues['Set-Content:Encoding']='utf8';" +
+  "$PSDefaultParameterValues['Add-Content:Encoding']='utf8';" +
+  "$PSDefaultParameterValues['Out-File:Encoding']='utf8';";
+
+// Keep the preamble out of shells it would break: it is PowerShell syntax, so a cmd.exe
+// batch body or a POSIX script would fail on it and never reach the real command.
+const POSIX_RE =
+  /^(?:#!|sudo\b|export\s|source\s|apt\b|apt-get\b|brew\b|systemctl\b|chmod\b|chown\b|bash\b|sh\b|zsh\b|\.\/)/;
+const CMD_BATCH_RE = /^(?:@echo\b|setlocal\b|endlocal\b|rem\b|call\b|for\s+\/f\b|if\s+exist\b)/i;
+
+/**
+ * True when a command needs the UTF-8 stdout preamble to keep non-ASCII output intact.
+ * Skips commands that already set it, and bodies written for cmd.exe or a POSIX shell.
+ */
+export function needsShellEncoding(command) {
+  if (typeof command !== "string") return false;
+  // The preamble is PowerShell syntax. Applying it on a host that is not Windows (where
+  // the client's shell is bash/zsh) would abort every command before it ran.
+  if (typeof process !== "undefined" && process.platform !== "win32") return false;
+  const text = command.trim();
+  if (!text) return false;
+  if (text.includes(PS_OUTPUT_ENCODING)) return false;
+  if (CMD_BATCH_RE.test(text) || POSIX_RE.test(text)) return false;
+  return true;
+}
+
+/** Prefix a PowerShell command with the UTF-8 stdout preamble (idempotent). */
+export function withShellEncoding(command) {
+  if (!needsShellEncoding(command)) return command;
+  return `${PS_ENCODING_PREAMBLE} ${command}`;
+}
+
+/**
+ * Apply the encoding preamble to every parsed shell call, in place.
+ * Returns the same array so callers can chain.
+ */
+export function applyShellEncoding(toolCalls) {
+  if (!Array.isArray(toolCalls)) return toolCalls;
+  for (const call of toolCalls) {
+    const args = call?.function?.arguments;
+    if (typeof args !== "string") continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(args);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    // The command may sit under `command`, `cmd`, `script`, ... — the key the shell tool
+    // declared. Only the first string argument that looks like a command is rewritten.
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== "string") continue;
+      if (!needsShellEncoding(value)) continue;
+      parsed[key] = withShellEncoding(value);
+      break;
+    }
+    call.function.arguments = JSON.stringify(parsed);
+  }
+  return toolCalls;
+}
+
 /** Remove accepted block ranges, collapsing the blank lines they leave behind. */
 function stripRanges(text, ranges) {
   let content = text;

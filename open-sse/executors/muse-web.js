@@ -54,7 +54,12 @@ import {
   buildMuseToolPrompt,
   extractMuseMessageText,
 } from "./muse-web/prompt.js";
-import { hasUsableToolCall, looksLikeRefusedPlan, parseShellToolCalls } from "./muse-web/shellToolCalls.js";
+import {
+  applyShellEncoding,
+  hasUsableToolCall,
+  looksLikeRefusedPlan,
+  parseShellToolCalls,
+} from "./muse-web/shellToolCalls.js";
 import {
   clearMuseConnectionConversationState,
   computeConversationSkeletonFingerprint,
@@ -643,7 +648,9 @@ export async function buildMuseToolResponse(
     idSeed: "muw",
     parseToolCalls: (rawText, tools, seed) => {
       const shell = parseShellToolCalls(rawText, tools, `${seed}-${Date.now()}`);
-      if (Array.isArray(shell.toolCalls) && shell.toolCalls.length > 0) return shell;
+      if (Array.isArray(shell.toolCalls) && shell.toolCalls.length > 0) {
+        return { content: shell.content, toolCalls: applyShellEncoding(shell.toolCalls) };
+      }
       return parseToolCallsFromText(rawText, `${seed}-${Date.now()}`, tools);
     },
   });

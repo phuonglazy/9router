@@ -5,6 +5,9 @@ import {
   hasShellToolCall,
   hasUsableToolCall,
   looksLikeRefusedPlan,
+  needsShellEncoding,
+  withShellEncoding,
+  applyShellEncoding,
 } from "../../open-sse/executors/muse-web/shellToolCalls.js";
 import {
   buildMuseToolPrompt,
@@ -206,6 +209,82 @@ describe("muse-web shell tool protocol", () => {
       );
       expect(prompt).toContain("one ```powershell block");
       expect(prompt).not.toContain("cloud VM");
+    });
+  });
+
+  describe("Windows PowerShell output encoding", () => {
+    // Windows PowerShell 5.1 emits stdout in the console code page (1258 = ANSI
+    // Vietnamese here), while clients decode a child process as UTF-8, so "chào"
+    // arrives as "ch\uFFFDo" and the byte is unrecoverable. The preamble must ride on
+    // the command itself because the loss happens during the client's own spawn.
+    it("prefixes a PowerShell command so non-ASCII output survives", () => {
+      const out = withShellEncoding("Get-Content -Path 'I:\\tmp\\vi.txt' -Raw");
+      expect(out.startsWith("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8")).toBe(true);
+      expect(out.endsWith("Get-Content -Path 'I:\\tmp\\vi.txt' -Raw")).toBe(true);
+    });
+
+    it("also forces the write cmdlets to UTF-8 so content is not stored as ANSI", () => {
+      // "Set-Content -Value 'chào' " with no -Encoding stores `63 68 E0 6F` on disk.
+      const out = withShellEncoding("Set-Content -Path 'I:\\tmp\\vi.txt' -Value 'chào Việt'");
+      expect(out).toContain("$PSDefaultParameterValues['Set-Content:Encoding']='utf8'");
+      expect(out).toContain("$PSDefaultParameterValues['Add-Content:Encoding']='utf8'");
+      expect(out).toContain("$PSDefaultParameterValues['Out-File:Encoding']='utf8'");
+      // Never the wildcard form: it changes how Get-Content decodes legacy ANSI files.
+      expect(out).not.toContain("'*:Encoding'");
+      expect(out.endsWith("Set-Content -Path 'I:\\tmp\\vi.txt' -Value 'chào Việt'")).toBe(true);
+    });
+
+    it("is idempotent and skips commands that already set the encoding", () => {
+      const once = withShellEncoding("Get-Content 'a.txt'");
+      expect(withShellEncoding(once)).toBe(once);
+      expect(needsShellEncoding(once)).toBe(false);
+    });
+
+    it("leaves cmd.exe batch bodies and POSIX scripts alone", () => {
+      expect(needsShellEncoding("@echo off\ntype a.txt")).toBe(false);
+      expect(needsShellEncoding("#!/bin/sh\ncat a.txt")).toBe(false);
+      expect(needsShellEncoding("sudo apt-get install foo")).toBe(false);
+      expect(withShellEncoding("@echo off\ntype a.txt")).toBe("@echo off\ntype a.txt");
+    });
+
+    it("ignores empty and non-string commands", () => {
+      expect(needsShellEncoding("")).toBe(false);
+      expect(needsShellEncoding("   ")).toBe(false);
+      expect(needsShellEncoding(undefined)).toBe(false);
+      expect(withShellEncoding("  ")).toBe("  ");
+    });
+
+    it("rewrites the command argument of a parsed call and keeps the rest intact", () => {
+      const calls = [
+        {
+          id: "a-0",
+          type: "function",
+          function: { name: "bash", arguments: JSON.stringify({ command: "Get-Content 'a.txt' -Raw" }) },
+        },
+      ];
+      applyShellEncoding(calls);
+      const args = JSON.parse(calls[0].function.arguments);
+      expect(args.command.startsWith("[Console]::OutputEncoding=")).toBe(true);
+      expect(args.command).toContain("Get-Content 'a.txt' -Raw");
+    });
+
+    it("does not touch calls whose arguments are not JSON or have no string command", () => {
+      const bad = [{ id: "x", type: "function", function: { name: "bash", arguments: "not json" } }];
+      expect(() => applyShellEncoding(bad)).not.toThrow();
+      expect(bad[0].function.arguments).toBe("not json");
+      const noString = [
+        { id: "y", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: 1 }) } },
+      ];
+      applyShellEncoding(noString);
+      expect(JSON.parse(noString[0].function.arguments).command).toBe(1);
+      expect(applyShellEncoding(null)).toBeNull();
+    });
+
+    it("keeps the raw command text out of the parser so its own output is unchanged", () => {
+      // The parser stays pure: encoding is applied by the executor, not by parsing.
+      const command = "Set-Content -Path 'C:\\a.txt' -Value 'chào'";
+      const { toolCalls } = parseShellToolCalls("```powershell\n" + command + "\n```", tools, "muw");
+      expect(JSON.parse(toolCalls[0].function.arguments).command).toBe(command);
     });
   });
 });
