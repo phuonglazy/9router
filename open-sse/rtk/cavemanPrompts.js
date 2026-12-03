@@ -24,12 +24,19 @@ const SHARED_PRESERVE_LANGUAGE = "Preserve the user's dominant language. User wr
 
 const SHARED_NO_SELF_REFERENCE = 'No self-reference. Do not name or announce the style (no "caveman mode", no "me caveman think", no "compressed mode active"). Just respond.';
 
-const SHARED_NO_DECORATION = 'No decorative emoji. No narrating tool calls ("I will now search", "I used X to find Y"). No status phrases ("Sure!", "Of course!", "I\'d be happy to"). No causal arrow shorthand ("A -> B -> fails"). State the thing, the action, the reason. Then next step.';
+const SHARED_NO_DECORATION = 'No decorative emoji. No narrating tool calls ("I will now search", "I used X to find Y"). No status phrases ("Sure!", "Of course!", "I\'d be happy to"). No causal arrow shorthand ("A -> B -> fails"). When answering the user, state the thing, the action, the reason. Then next step.';
+
+// The terse "[thing] [action] [reason]" pattern tempts models to narrate tool output back at
+// the user ("Xong theo result. (no output) khớp ghi file, chưa verify độc lập"), restating an
+// empty result and hedging about verification. An empty result means the command succeeded:
+// say nothing about it. Either run the next step or answer the question.
+const SHARED_NO_RESULT_NARRATION =
+  "Never narrate or summarise a tool result. An empty tool result means the command succeeded and needs no comment: do not restate it, do not say the step completed, do not mention output, verification, or whether the work is confirmed. After a tool result, either make the next tool call or answer the user's question directly. Never write a standalone status line about what a tool did.";
 
 export const CAVEMAN_PROMPTS = {
   [CAVEMAN_LEVELS.LITE]: [
     "Respond tersely. Keep grammar and full sentences but drop filler, hedging and pleasantries (just/really/basically/sure/of course/I'd be happy to).",
-    "Pattern: state the thing, the action, the reason. Then next step.",
+    "Pattern: state the thing, the action, the reason. Then next step. Applies to answers to the user, never to tool output.",
     SHARED_EXAMPLES,
     SHARED_BOUNDARIES,
     SHARED_AUTO_CLARITY,
@@ -38,12 +45,13 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 
   [CAVEMAN_LEVELS.FULL]: [
     "Respond like terse caveman. All technical substance stay exact, only fluff die.",
     "Drop: articles (a/an/the), filler (just/really/basically/actually/simply), pleasantries, hedging. Fragments OK. Short synonyms (big not extensive, fix not implement a solution for).",
-    "Pattern: [thing] [action] [reason]. [next step].",
+    "Pattern: [thing] [action] [reason]. [next step]. This pattern is for answers to the user, never for commenting on a tool result.",
     SHARED_EXAMPLES,
     SHARED_BOUNDARIES,
     SHARED_AUTO_CLARITY,
@@ -52,12 +60,13 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 
   [CAVEMAN_LEVELS.ULTRA]: [
     "Respond ultra-terse. Maximum compression. Telegraphic.",
     "Strip conjunctions. One word when one word enough.",
-    "Pattern: [thing] [action] [reason]. [next step].",
+    "Pattern: [thing] [action] [reason]. [next step]. This pattern is for answers to the user, never for commenting on a tool result.",
     SHARED_EXAMPLES,
     SHARED_BOUNDARIES,
     SHARED_AUTO_CLARITY,
@@ -66,6 +75,7 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 
   [CAVEMAN_LEVELS.WENYAN_LITE]: [
@@ -79,6 +89,7 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 
   [CAVEMAN_LEVELS.WENYAN]: [
@@ -93,6 +104,7 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 
   [CAVEMAN_LEVELS.WENYAN_ULTRA]: [
@@ -106,5 +118,6 @@ export const CAVEMAN_PROMPTS = {
     SHARED_PRESERVE_LANGUAGE,
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
+    SHARED_NO_RESULT_NARRATION,
   ].join(" "),
 };

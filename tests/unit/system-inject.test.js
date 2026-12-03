@@ -471,3 +471,67 @@ describe("system-inject fail-open", () => {
     expect(body.messages[0].content).toContain(afterCaveman);
   });
 });
+
+// The guard must survive injection on every wire shape, because the providers the user
+// actually codes with (cx/gpt-5.5 chat, claude-opus Claude, ag Gemini) all take a system
+// field the RTK savers rewrite after translation.
+describe("caveman tool-result narration guard reaches the wire", () => {
+  const GUARD_TEXT = "Never narrate or summarise a tool result";
+
+  it("chat messages carry the guard", () => {
+    const body = { messages: [{ role: ROLE.SYSTEM, content: "base" }, { role: ROLE.USER, content: "hi" }] };
+    injectCaveman(body, FORMATS.OPENAI, "ultra");
+    expect(body.messages[0].content).toContain(GUARD_TEXT);
+  });
+
+  it("claude system string carries the guard", () => {
+    const body = { system: "base", messages: [{ role: "user", content: "hi" }] };
+    injectCaveman(body, FORMATS.CLAUDE, "ultra");
+    expect(body.system).toContain(GUARD_TEXT);
+  });
+
+  it("claude system block array carries the guard", () => {
+    const body = {
+      system: [{ type: CLAUDE_BLOCK.TEXT, text: "base", cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: "hi" }],
+    };
+    injectCaveman(body, FORMATS.CLAUDE, "ultra");
+    const texts = body.system.map((b) => b.text).join("\n");
+    expect(texts).toContain(GUARD_TEXT);
+    // cache_control must stay last so prompt caching still hits
+    expect(body.system[body.system.length - 1].cache_control).toEqual({ type: "ephemeral" });
+  });
+
+  it("gemini systemInstruction carries the guard", () => {
+    const body = { systemInstruction: { parts: [{ text: "base" }] }, contents: [] };
+    injectCaveman(body, FORMATS.GEMINI, "ultra");
+    const texts = body.systemInstruction.parts.map((p) => p.text).join("\n");
+    expect(texts).toContain(GUARD_TEXT);
+  });
+
+  it("kiro user turn carries the guard", () => {
+    const body = {
+      conversationState: {
+        currentMessage: { userInputMessage: { content: "hi" } },
+      },
+    };
+    injectCaveman(body, FORMATS.KIRO, "ultra");
+    expect(body.conversationState.currentMessage.userInputMessage.content).toContain(GUARD_TEXT);
+  });
+
+  it("applied twice, the guard appears once (idempotent)", () => {
+    const body = { messages: [{ role: ROLE.SYSTEM, content: "base" }] };
+    injectCaveman(body, FORMATS.OPENAI, "ultra");
+    injectCaveman(body, FORMATS.OPENAI, "ultra");
+    const occurrences = body.messages[0].content.split(GUARD_TEXT).length - 1;
+    expect(occurrences).toBe(1);
+  });
+
+  it("guard is present at every level the user can pick", () => {
+    for (const level of ["lite", "full", "ultra", "wenyan-lite", "wenyan", "wenyan-ultra"]) {
+      const body = { messages: [{ role: ROLE.SYSTEM, content: "base" }] };
+      injectCaveman(body, FORMATS.OPENAI, level);
+      expect(body.messages[0].content).toContain(GUARD_TEXT);
+    }
+  });
+});

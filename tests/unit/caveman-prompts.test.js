@@ -77,3 +77,33 @@ describe("Caveman ULTRA targeted sync", () => {
     expect(ultra).not.toContain("X → Y");
   });
 });
+
+describe("Caveman tool-result narration guard", () => {
+  it("every level forbids narrating a tool result", () => {
+    for (const level of LEVEL_KEYS) {
+      expect(CAVEMAN_PROMPTS[level]).toContain("Never narrate or summarise a tool result");
+    }
+  });
+
+  it("every level says an empty tool result means success and needs no comment", () => {
+    for (const level of LEVEL_KEYS) {
+      expect(CAVEMAN_PROMPTS[level]).toContain(
+        "An empty tool result means the command succeeded and needs no comment"
+      );
+    }
+  });
+
+  it("every level bans verification hedging about the tool result", () => {
+    for (const level of LEVEL_KEYS) {
+      expect(CAVEMAN_PROMPTS[level]).toContain(
+        "do not mention output, verification, or whether the work is confirmed"
+      );
+    }
+  });
+
+  it("levels that carry the terse pattern scope it to answers, not tool output", () => {
+    for (const level of [CAVEMAN_LEVELS.LITE, CAVEMAN_LEVELS.FULL, CAVEMAN_LEVELS.ULTRA]) {
+      expect(CAVEMAN_PROMPTS[level]).toMatch(/never (for commenting on a tool result|to tool output)/);
+    }
+  });
+});
