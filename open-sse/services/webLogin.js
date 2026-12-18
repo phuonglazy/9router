@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import net from "node:net";
 import path, { join } from "node:path";
 import { getWebLoginConfig } from "./webLoginConfig.js";
-import { getWritableDataDir } from "../utils/writableDataDir.js";
+import { resolveWritableDataPath } from "../utils/writableDataDir.js";
 import { pruneProfileCaches, formatBytes } from "./browserProfileCache.js";
 import { resolveSystemChromeExecutable } from "../executors/browserExecutableCheck.js";
 
@@ -24,7 +24,7 @@ const CDP_CONNECT_TIMEOUT_MS = 15000;
 // Shared browser profiles: one Google login in a profile makes every
 // "Continue with Google" provider login a single click.
 function profileDir(profileName) {
-  return path.join(getWritableDataDir(), "browser-profiles", sanitizeProfileName(profileName));
+  return resolveWritableDataPath("browser-profiles", sanitizeProfileName(profileName));
 }
 
 function matchesDomain(cookieDomain, cookie) {
@@ -286,7 +286,7 @@ export function getWebLoginStatus(providerId) {
 
 /** Existing browser profiles the user can pick from (shared across providers). */
 export function listWebLoginProfiles() {
-  const root = path.join(getWritableDataDir(), "browser-profiles");
+  const root = resolveWritableDataPath("browser-profiles");
   try {
     return readdirSync(root, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && entry.name !== "web-login")
@@ -320,7 +320,7 @@ export function deleteWebLoginProfile(rawName) {
     err.status = 409;
     throw err;
   }
-  const root = path.resolve(getWritableDataDir(), "browser-profiles");
+  const root = path.resolve(resolveWritableDataPath("browser-profiles"));
   const target = path.resolve(root, cleaned);
   if (!target.startsWith(root + path.sep) || path.basename(target) !== cleaned) {
     const err = new Error("Invalid profile path");

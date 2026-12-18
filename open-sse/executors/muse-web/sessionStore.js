@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { getWritableDataDir } from "../../utils/writableDataDir.js";
+import { resolveWritableDataPath } from "../../utils/writableDataDir.js";
 import { isMuseThreadUrl } from "./session.js";
 import {
   computeConversationSkeletonFingerprint,
@@ -78,7 +78,7 @@ function resolvePersistenceFilePath() {
     return null;
   }
   try {
-    return path.join(getWritableDataDir(), "muse-web-sessions.json");
+    return resolveWritableDataPath("muse-web-sessions.json");
   } catch {
     return null;
   }

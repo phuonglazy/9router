@@ -14,6 +14,7 @@ import {
   USAGE_COOKIE_PROVIDERS,
 } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
 
 export const dynamic = "force-dynamic";
 
@@ -213,6 +214,11 @@ export async function GET(request, { params }) {
       }
     }
 
+    // A 429-limited account needs a fresh read (not the cached one) to prove its quota is back.
+    const isRateLimited = Number(connection.errorCode) === 429;
+    const readOptions = { force: force || isRateLimited };
+    const readStartedAt = Date.now();
+
     // Fetch usage from provider API
     const isGeminiWeb = connection.provider === "gemini-web";
     const isMuseWeb = connection.provider === "muse-web";
@@ -243,7 +249,7 @@ export async function GET(request, { params }) {
         : null;
 
     let usage = await getUsageForProvider(connection, proxyOptions, {
-      force,
+      ...readOptions,
       localTokenStats,
       onCookieRotated,
       onProfileCookieRefresh,
@@ -270,9 +276,17 @@ export async function GET(request, { params }) {
       try {
         const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
         connection = retryResult.connection;
-        usage = await getUsageForProvider(connection, proxyOptions, { force });
+        usage = await getUsageForProvider(connection, proxyOptions, readOptions);
       } catch (retryError) {
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
+      }
+    }
+
+    if (isRateLimited) {
+      try {
+        await releaseRateLimitFromUsage(connection.id, usage, readStartedAt);
+      } catch (error) {
+        console.warn(`[Usage] ${connection.provider}: failed to release 429 lock: ${error.message}`);
       }
     }
 

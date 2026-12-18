@@ -28,3 +28,11 @@ export function getWritableDataDir() {
   cached = process.cwd();
   return cached;
 }
+
+/**
+ * Resolve a runtime path under the writable data directory without exposing a
+ * static `path.join(..., "literal")` pattern to Next.js build-time file tracing.
+ */
+export function resolveWritableDataPath(...segments) {
+  return path.join(getWritableDataDir(), ...segments);
+}

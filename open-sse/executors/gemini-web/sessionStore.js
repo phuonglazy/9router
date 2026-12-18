@@ -12,7 +12,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getWritableDataDir } from "../../utils/writableDataDir.js";
+import { resolveWritableDataPath } from "../../utils/writableDataDir.js";
 import { MODEL_ALIASES, splitPublicModel } from "./protocol.js";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -40,7 +40,7 @@ function resolvePersistenceFilePath() {
     return null;
   }
   try {
-    return path.join(getWritableDataDir(), "gemini-web-sessions.json");
+    return resolveWritableDataPath("gemini-web-sessions.json");
   } catch {
     return null;
   }

@@ -287,10 +287,11 @@ export function parseCookieString(raw, domain) {
           sameSite: "Lax",
         };
       }
+      const host = cleanHost || domain.replace(/^\./, "");
       return {
         name,
         value,
-        domain: domain.startsWith(".") ? domain : `.${domain}`,
+        domain: name.startsWith("__Host-") ? host : `.${host}`,
         path: "/",
         expires: -1,
         httpOnly: false,
