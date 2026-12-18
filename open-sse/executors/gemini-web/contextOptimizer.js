@@ -175,7 +175,40 @@ export function compactHandoffMessages(
 
   const nextMessages = messages.map((m, idx) => {
     if (!m || typeof m !== "object") return m;
-    if (idx >= recentBoundary || m.role !== "tool") return m;
+    if (idx >= recentBoundary) return m;
+
+    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      let modifiedCalls = false;
+      const nextCalls = m.tool_calls.map((tc) => {
+        const rawArgs = tc?.function?.arguments;
+        if (typeof rawArgs !== "string" || rawArgs.length <= oldToolMaxChars) return tc;
+        const toolName = typeof tc?.function?.name === "string" ? tc.function.name : "tool";
+        const filePath = extractToolFilePath(rawArgs);
+        const previewLen = Math.min(oldToolEdgeChars, 400);
+        const omitted = Math.max(0, rawArgs.length - previewLen);
+        const replacement = JSON.stringify({
+          _compacted: true,
+          tool: toolName,
+          ...(filePath ? { filePath } : {}),
+          omittedChars: omitted,
+          preview: rawArgs.slice(0, previewLen),
+        });
+        if (replacement.length >= rawArgs.length) return tc;
+        modifiedCalls = true;
+        truncatedTools += 1;
+        charsSaved += rawArgs.length - replacement.length;
+        return {
+          ...tc,
+          function: {
+            ...tc.function,
+            arguments: replacement,
+          },
+        };
+      });
+      return modifiedCalls ? { ...m, tool_calls: nextCalls } : m;
+    }
+
+    if (m.role !== "tool") return m;
 
     const rawText = extractRawText(m.content);
     if (!rawText) return m;

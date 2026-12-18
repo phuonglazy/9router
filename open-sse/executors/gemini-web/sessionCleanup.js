@@ -9,6 +9,7 @@ import {
   deleteGeminiConversation,
   getAccountStateByConnectionId,
   getOrCreateAccountState,
+  isAccountTurnActive,
 } from "./accountState.js";
 import {
   claimPendingDeletes,
@@ -16,6 +17,7 @@ import {
   enqueuePendingDelete,
   failPendingDelete,
   pruneExpiredSessions,
+  releasePendingDelete,
 } from "./sessionStore.js";
 
 const SWEEP_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
@@ -172,6 +174,7 @@ export async function runCleanupPass({
   let attempted = 0;
   let deleted = 0;
   let failed = 0;
+  let deferred = 0;
 
   try {
     const effectiveMode = await resolveHistoryCleanupSetting(historyCleanupMode);
@@ -185,17 +188,24 @@ export async function runCleanupPass({
 
     const batch = claimPendingDeletes(limit);
     if (!batch || batch.length === 0) {
-      return { skipped: false, attempted: 0, deleted: 0, failed: 0 };
+      return { skipped: false, attempted: 0, deleted: 0, failed: 0, deferred: 0 };
     }
 
     for (let i = 0; i < batch.length; i += 1) {
       if (signal?.aborted) break;
+
+      const item = batch[i];
+      if (item?.connectionId && isAccountTurnActive(item.connectionId)) {
+        releasePendingDelete(item.cid);
+        deferred += 1;
+        continue;
+      }
+
       if (i > 0 && interCallDelayMs > 0) {
         await sleepWithAbort(interCallDelayMs, signal);
         if (signal?.aborted) break;
       }
 
-      const item = batch[i];
       attempted += 1;
 
       const resolved = await resolveAccountForCleanup(
@@ -239,7 +249,7 @@ export async function runCleanupPass({
       }
     }
 
-    return { skipped: false, attempted, deleted, failed };
+    return { skipped: false, attempted, deleted, failed, deferred };
   } finally {
     isSweepRunning = false;
   }

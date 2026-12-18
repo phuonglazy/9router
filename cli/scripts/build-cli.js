@@ -201,6 +201,8 @@ function buildCliPackage() {
 
   // Step 1: Build app with Next.js (workspace tracing root → traced node_modules in standalone).
   console.log("1️⃣  Building Next.js app...");
+  const buildTempDir = path.join(buildHomeDir, "Temp");
+  fs.mkdirSync(buildTempDir, { recursive: true });
   try {
     execSync("npm run build", {
       stdio: "inherit",
@@ -211,6 +213,8 @@ function buildCliPackage() {
         USERPROFILE: buildHomeDir,
         APPDATA: path.join(buildHomeDir, "AppData", "Roaming"),
         LOCALAPPDATA: path.join(buildHomeDir, "AppData", "Local"),
+        TEMP: buildTempDir,
+        TMP: buildTempDir,
         NEXT_DIST_DIR: buildDistDirName,
         NEXT_TRACING_ROOT_MODE: "workspace",
       }

@@ -208,6 +208,7 @@ export const THINKING_LEVELS = [
 export const GEMINI_ERROR_MESSAGES = {
   1013: "Gemini encountered a temporary generation error",
   1037: "Gemini usage limit exceeded for the requested model",
+  1040: "Gemini requires accepting the updated Terms of Service on gemini.google.com",
   1050: "The requested Gemini model is inconsistent with the conversation",
   1052: "The requested Gemini model header is invalid or unavailable",
   1060: "Gemini temporarily blocked this IP address",
@@ -233,6 +234,26 @@ export class ChannelAuthError extends Error {
     this.name = "ChannelAuthError";
     this.status = 401;
   }
+}
+
+export const GEMINI_SAFETY_BLOCK_RE =
+  /(?:This request was blocked by Gemini['’]s filters|Response was blocked(?:\s+(?:by|due to))?|blocked by Gemini['’]s filters|Yêu cầu này đã bị bộ lọc(?:\s+an toàn)? của Gemini chặn|Phản hồi(?:\s+này)? đã bị bộ lọc(?:\s+an toàn)? của Gemini chặn)/i;
+
+/**
+ * Detect whether Gemini replaced or truncated a response mid-stream with its
+ * safety filter message, returning `{ matched, index, notice }`.
+ */
+export function extractGeminiSafetyBlockNotice(text) {
+  const str = typeof text === "string" ? text : "";
+  if (!str) return { matched: false, index: -1, notice: "" };
+  const match = GEMINI_SAFETY_BLOCK_RE.exec(str);
+  if (!match) return { matched: false, index: -1, notice: "" };
+  const notice = str.slice(match.index).trim();
+  return {
+    matched: true,
+    index: match.index,
+    notice,
+  };
 }
 
 export function isSoftError(content) {
@@ -1031,6 +1052,18 @@ export function extractGeminiErrorCode(value) {
     if (textCode !== null) return textCode;
     return extractProtobufBardErrorCode(buf);
   }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (value.code === "TOS_NOT_ACCEPTED") return 1040;
+    if (typeof value.userVisibleErrorMessage === "string") {
+      const m = /\((\d{4})\)\s*$/.exec(value.userVisibleErrorMessage.trim());
+      if (m) return Number.parseInt(m[1], 10);
+    }
+    for (const v of Object.values(value)) {
+      const nestedCode = extractGeminiErrorCode(v);
+      if (nestedCode !== null) return nestedCode;
+    }
+    return null;
+  }
   if (!Array.isArray(value)) return null;
   if (value.length > 0 && value[0] === "wrb.fr") {
     const code = getNestedValue(value, [5, 2, 0, 1, 0]);
@@ -1081,6 +1114,8 @@ export function createGeminiErrorFromCode(code, model) {
     if (code === 1095) {
       error.retryAfter = 90;
     }
+  } else if (code === 1040) {
+    error.status = 403;
   } else if (code === 1050 || code === 1052) {
     error.status = 400;
   } else {

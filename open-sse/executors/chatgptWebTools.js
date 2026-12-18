@@ -12,7 +12,10 @@
 // `buildToolModeResponse()` accepts an `idSeed` so every provider gets its own
 // `tool_calls[].id` prefix.
 
-import { buildToolAwareResult } from "../translator/webTools.js";
+import {
+  buildToolAwareResult,
+  sanitizeUserFacingToolContent,
+} from "../translator/webTools.js";
 
 const SSE_HEADERS = {
   "Content-Type": "text/event-stream",
@@ -50,11 +53,14 @@ async function applyToolCallsToJsonResponse(response, requestedTools, idSeed, pa
       typeof rawMessage.reasoning_content === "string" && rawMessage.reasoning_content
         ? rawMessage.reasoning_content
         : undefined;
-    const { content, toolCalls, finishReason } = parseToolCalls
+    const { content: rawParsedContent, toolCalls, finishReason } = parseToolCalls
       ? normalizeParsed(
           parseToolCalls(rawContent, requestedTools, idSeed)
         )
       : buildToolAwareResult(rawContent, requestedTools, idSeed);
+    const content = sanitizeUserFacingToolContent(rawParsedContent, {
+      hasToolCalls: Boolean(toolCalls),
+    });
     if (toolCalls) {
       json.choices[0].message = {
         role: "assistant",

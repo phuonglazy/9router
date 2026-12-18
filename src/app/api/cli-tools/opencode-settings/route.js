@@ -5,6 +5,7 @@ import { resolveCliApiKey } from "../resolveApiKey.js";
 import { ALIAS_TO_ID } from "@/shared/constants/providers";
 import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
+import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { exec } from "child_process";
 import { promisify } from "util";
 import fs from "fs/promises";
@@ -19,6 +20,16 @@ const getConfigPath = () => path.join(getConfigDir(), "opencode.json");
 const ALIAS_TO_PROVIDER_ID = {
   ...Object.fromEntries(Object.entries(PROVIDER_ID_TO_ALIAS).map(([id, alias]) => [alias, id])),
   ...ALIAS_TO_ID,
+  gweb: "gemini-web",
+  mu: "muse-web",
+};
+
+const resolveModelCapabilities = (fullModelId) => {
+  const slash = fullModelId.indexOf("/");
+  if (slash <= 0) return getCapabilitiesForModel(null, fullModelId);
+  const alias = fullModelId.slice(0, slash);
+  const providerId = ALIAS_TO_PROVIDER_ID[alias] || alias;
+  return getCapabilitiesForModel(providerId, fullModelId.slice(slash + 1));
 };
 
 // opencode "variants" built from the levels 9Router itself offers for a model
@@ -155,9 +166,25 @@ export async function POST(request) {
     // Add or update entries for all requested models
     for (const m of modelsArray) {
       if (!m || typeof m !== "string") continue;
-      const entry = { name: m, modalities: { input: ["text", "image"], output: ["text"] } };
+      const prev = existingProvider.models[m];
+      const caps = resolveModelCapabilities(m);
+      const entry = {
+        name: m,
+        modalities: { input: ["text", "image"], output: ["text"] },
+      };
+      const limit =
+        prev?.limit ||
+        (caps?.contextWindow || caps?.maxOutput
+          ? {
+              ...(caps.contextWindow ? { context: caps.contextWindow } : {}),
+              ...(caps.maxOutput ? { output: caps.maxOutput } : {}),
+            }
+          : null);
+      if (limit) entry.limit = limit;
+      if (caps?.tools !== false) entry.tool_call = true;
+      if (caps?.reasoning === true) entry.reasoning = true;
       // Keep variants the user already tuned; only generate them when absent.
-      const variants = existingProvider.models[m]?.variants || buildEffortVariants(m);
+      const variants = prev?.variants || buildEffortVariants(m);
       if (variants) entry.variants = variants;
       existingProvider.models[m] = entry;
     }

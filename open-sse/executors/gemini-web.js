@@ -27,6 +27,7 @@ import { toPlaywrightCookies } from "../utils/webCookieAuth.js";
 import {
   getToolNonce,
   hasMalformedToolBlock,
+  inspectToolCallExtraction,
   parseToolCallsFromText,
   prepareToolMessages,
   setToolNonce,
@@ -34,9 +35,13 @@ import {
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
 import {
+  beginAccountTurn,
   ensureAccountReady,
   fetchAccountMetadata,
   invalidateAccountMetadata,
+  isDeltaCooldownActive,
+  recordDeltaSuccess,
+  recordDeltaTimeout,
 } from "./gemini-web/accountState.js";
 import {
   ensureCleanupSweeperStarted,
@@ -52,6 +57,7 @@ import {
   ChannelAuthError,
   DEFAULT_THINKING_LEVEL,
   DEFAULT_THINKING_LEVEL_IDS,
+  extractGeminiSafetyBlockNotice,
   getThinkingLevelsForModel,
   PROCESS_SESSION_URL,
   resolveAccountModel,
@@ -59,6 +65,7 @@ import {
   resolveLegacyModel,
   resolveThinkingLevelId,
   splitPublicModel,
+  THINKING_LEVEL_ALIASES,
   THINKING_LEVELS,
   validateModelAccess,
 } from "./gemini-web/protocol.js";
@@ -74,6 +81,7 @@ import {
   saveConversationState,
 } from "./gemini-web/sessionStore.js";
 import {
+  DEFAULT_STREAM_TIMEOUT_MS,
   extractAttachmentsFromMessages,
   runGeminiWebChatTurn,
   uploadGeminiAttachments,
@@ -292,15 +300,83 @@ export function buildGeminiPrompt(messages, { taskAnchor = "" } = {}) {
  * Build the structured plain-text prompt when prompt-emulated tool calling is active
  * on a full handoff turn (`conversation = null`).
  */
+function buildCompactToolRoster(requestedTools) {
+  if (!Array.isArray(requestedTools) || requestedTools.length === 0) return "";
+  const entries = [];
+  for (const t of requestedTools.slice(0, 20)) {
+    const fn = t?.function;
+    if (!fn?.name) continue;
+    const props = fn?.parameters?.properties || {};
+    const required = new Set(Array.isArray(fn?.parameters?.required) ? fn.parameters.required : []);
+    const paramNames = Object.keys(props)
+      .map((k) => (required.has(k) ? `${k}*` : k))
+      .join(", ");
+    entries.push(`${fn.name}(${paramNames})`);
+  }
+  return entries.length > 0 ? `[Active tool roster (* = required): ${entries.join(" | ")}]` : "";
+}
+
+function parseToolChoiceDirective(toolChoice) {
+  if (!toolChoice) return { mode: "auto", forcedToolName: null };
+  if (typeof toolChoice === "string") {
+    const lower = toolChoice.trim().toLowerCase();
+    if (lower === "none") return { mode: "none", forcedToolName: null };
+    if (lower === "required" || lower === "any") {
+      return { mode: "required", forcedToolName: null };
+    }
+    return { mode: "auto", forcedToolName: null };
+  }
+  if (typeof toolChoice === "object") {
+    const type = String(toolChoice.type || "").toLowerCase();
+    if (type === "none") return { mode: "none", forcedToolName: null };
+    if (type === "required" || type === "any") return { mode: "required", forcedToolName: null };
+    const forcedName =
+      (typeof toolChoice.function?.name === "string" && toolChoice.function.name.trim()) ||
+      (typeof toolChoice.name === "string" && toolChoice.name.trim()) ||
+      null;
+    if (forcedName) return { mode: "function", forcedToolName: forcedName };
+  }
+  return { mode: "auto", forcedToolName: null };
+}
+
+function buildToolChoiceInstruction(toolChoiceInfo, toolNonce = "") {
+  if (!toolChoiceInfo || toolChoiceInfo.mode === "auto" || toolChoiceInfo.mode === "none") {
+    return "";
+  }
+  const nonceClause = toolNonce ? `, "_nonce": "${toolNonce}"` : "";
+  if (toolChoiceInfo.mode === "function" && toolChoiceInfo.forcedToolName) {
+    return `[Tool requirement: you MUST invoke client tool "${toolChoiceInfo.forcedToolName}" via <tool>{"name": "${toolChoiceInfo.forcedToolName}", "arguments": { ... }${nonceClause}}</tool> in this turn.]`;
+  }
+  if (toolChoiceInfo.mode === "required") {
+    return `[Tool requirement: you MUST invoke at least one client tool via <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> in this turn; do not answer without calling a tool.]`;
+  }
+  return "";
+}
+
+const LOCAL_TOOL_REFUSAL_RE =
+  /(?:(?:don't|do not|cannot|can't|unable to|lack|no)\s+(?:have\s+)?(?:direct\s+)?(?:access|ability|permission)\s+to\s+(?:your\s+|the\s+)?(?:local\s+)?(?:files?|filesystem|disk|workspace|repository|repo|terminal|shell|bash|command)|(?:run|execute)\s+(?:this|the\s+command)\s+(?:manually|yourself|on\s+your\s+(?:own\s+)?machine)|cannot\s+(?:read|edit|write|modify|run)\s+(?:files?|commands?)\s+directly|as an ai[^.\n]{0,80}(?:cannot|can't|unable to)\s+(?:access|read|write|edit|execute))/i;
+
+export function looksLikeLocalToolRefusal(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  return LOCAL_TOOL_REFUSAL_RE.test(text);
+}
+
+/**
+ * Flatten OpenAI-style multi-turn `messages[]` into a structured plain-text prompt
+ * for full handoff turns (`conversation = null`) on Gemini Web.
+ */
 export function buildGeminiToolPrompt(
   effectiveMessages,
-  { toolNonce = "", taskAnchor = "" } = {}
+  { toolNonce = "", taskAnchor = "", requestedTools = [], toolChoice = null } = {}
 ) {
   if (!Array.isArray(effectiveMessages)) return "";
   const toolPrompt = effectiveMessages
     .filter((m) => (m?.role === "system" || m?.role === "developer") && extractMessageText(m?.content))
     .map((m) => extractMessageText(m.content))
     .join("\n\n");
+  const toolChoiceInfo = parseToolChoiceDirective(toolChoice);
+  const rosterBlock = buildCompactToolRoster(requestedTools);
+  const choiceBlock = buildToolChoiceInstruction(toolChoiceInfo, toolNonce);
   const lastUserIdx = effectiveMessages.map((m) => m?.role).lastIndexOf("user");
   let lastTurnIdx = -1;
   for (let i = effectiveMessages.length - 1; i >= 0; i -= 1) {
@@ -347,6 +423,8 @@ export function buildGeminiToolPrompt(
       );
     }
     if (taskAnchor) parts.push(taskAnchor);
+    if (rosterBlock) parts.push(rosterBlock);
+    if (choiceBlock) parts.push(choiceBlock);
     const nonceReminder = toolNonce
       ? ` If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${toolNonce}"}</tool>.`
       : "";
@@ -380,7 +458,9 @@ export function buildGeminiToolPrompt(
     }
   }
 
-  if (prior.length === 0) return toolPrompt ? `${toolPrompt}\n\n${userText}` : userText;
+  if (prior.length === 0) {
+    return [toolPrompt, rosterBlock, userText, choiceBlock].filter(Boolean).join("\n\n");
+  }
 
   const parts = [];
   if (toolPrompt) parts.push(toolPrompt);
@@ -388,7 +468,9 @@ export function buildGeminiToolPrompt(
     `Previous conversation:\n<conversation_history>\n${prior.join("\n\n")}\n</conversation_history>`
   );
   if (taskAnchor) parts.push(taskAnchor);
+  if (rosterBlock) parts.push(rosterBlock);
   parts.push(`Current user message:\n${userText}`);
+  if (choiceBlock) parts.push(choiceBlock);
   return parts.join("\n\n");
 }
 
@@ -398,7 +480,13 @@ export function buildGeminiToolPrompt(
  */
 export function buildGeminiDeltaPrompt(
   deltaMessages,
-  { hasTools = false, toolNonce = "", requestedTools = [], goalAnchor = "" } = {}
+  {
+    hasTools = false,
+    toolNonce = "",
+    requestedTools = [],
+    goalAnchor = "",
+    toolChoice = null,
+  } = {}
 ) {
   if (!Array.isArray(deltaMessages) || deltaMessages.length === 0) return "";
 
@@ -436,6 +524,9 @@ export function buildGeminiDeltaPrompt(
     return anchorBlock ? `${bodyText}\n\n${anchorBlock}` : bodyText;
   }
 
+  const rosterBlock = buildCompactToolRoster(requestedTools);
+  const toolChoiceInfo = parseToolChoiceDirective(toolChoice);
+  const choiceBlock = buildToolChoiceInstruction(toolChoiceInfo, toolNonce);
   const toolNamesHint =
     Array.isArray(requestedTools) && requestedTools.length > 0
       ? requestedTools
@@ -449,12 +540,12 @@ export function buildGeminiDeltaPrompt(
 
   if (lastRole === "tool") {
     const closing = `Continue the task using the tool results above. Do NOT repeat tool calls that already succeeded; perform the next step or give the final answer. If invoking a client tool, emit <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool>.`;
-    return [bodyText, anchorBlock, closing].filter(Boolean).join("\n\n");
+    return [bodyText, anchorBlock, rosterBlock, choiceBlock, closing].filter(Boolean).join("\n\n");
   }
 
   if (!bodyText) return "";
   const reminder = `[Client protocol reminder: client tools${toolNamesHint ? ` (${toolNamesHint})` : ""} remain active via <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool>.]`;
-  return [bodyText, anchorBlock, reminder].filter(Boolean).join("\n\n");
+  return [bodyText, anchorBlock, rosterBlock, choiceBlock, reminder].filter(Boolean).join("\n\n");
 }
 
 function buildDefaultAttachmentPrompt(attachments) {
@@ -475,12 +566,91 @@ function buildDefaultAttachmentPrompt(attachments) {
       : "Analyze the attached file(s).";
 }
 
+const SSE_KEEPALIVE_INTERVAL_MS = 10_000;
+
+function createSafeSseWriter(controller, encoder) {
+  let closed = false;
+  let keepaliveTimer = null;
+
+  const stopKeepalive = () => {
+    if (keepaliveTimer !== null) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+
+  const enqueue = (text) => {
+    if (closed || !text) return false;
+    try {
+      controller.enqueue(encoder.encode(text));
+      return true;
+    } catch {
+      closed = true;
+      stopKeepalive();
+      return false;
+    }
+  };
+
+  const startKeepalive = (intervalMs = SSE_KEEPALIVE_INTERVAL_MS) => {
+    stopKeepalive();
+    if (closed || !Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    keepaliveTimer = setInterval(() => {
+      if (closed) {
+        stopKeepalive();
+        return;
+      }
+      enqueue(": gemini-keepalive\n\n");
+    }, intervalMs);
+    keepaliveTimer.unref?.();
+  };
+
+  const close = () => {
+    stopKeepalive();
+    if (closed) return;
+    closed = true;
+    try {
+      controller.close();
+    } catch {
+      /* controller already closed/errored */
+    }
+  };
+
+  const markClosed = () => {
+    closed = true;
+    stopKeepalive();
+  };
+
+  return {
+    enqueue,
+    startKeepalive,
+    stopKeepalive,
+    close,
+    markClosed,
+    isClosed: () => closed,
+  };
+}
+
 function isRecoverableDeltaSessionError(err) {
   if (!err) return false;
-  if (err.geminiErrorCode === 1050 || err.geminiErrorCode === 1052) return true;
-  if (err.code === "MODEL_MODE_REFUSED" || err.status === 400) return true;
+  if (
+    err.geminiErrorCode === 1050 ||
+    err.geminiErrorCode === 1052 ||
+    err.geminiErrorCode === 1167 ||
+    err.geminiErrorCode === 1016
+  ) {
+    return true;
+  }
+  if (err.code === "MODEL_MODE_REFUSED" || err.status === 400 || err.status === 504) return true;
   const msg = String(err.message || "").toLowerCase();
-  if (msg.includes("1050") || msg.includes("inconsistent with the conversation")) return true;
+  if (
+    msg.includes("1050") ||
+    msg.includes("1167") ||
+    msg.includes("1016") ||
+    msg.includes("inconsistent with the conversation") ||
+    msg.includes("couldn't load conversation")
+  ) {
+    return true;
+  }
   if (err.status === 502 && msg.includes("without a response")) return true;
   return false;
 }
@@ -820,22 +990,31 @@ export class GeminiWebExecutor extends BaseExecutor {
         }
       : null;
 
+    const state = await ensureAccountReady({
+      connectionId,
+      cookieStr: cookie,
+      proxyOptions,
+      authUser,
+      onCookieRotated,
+      onProfileCookieRefresh,
+      signal,
+    });
+    const endTurn = beginAccountTurn(state);
+    let streamOwnedTurn = false;
+    const turnAbortController = new AbortController();
+    const onParentSignalAbort = () => turnAbortController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) turnAbortController.abort(signal.reason);
+      else signal.addEventListener("abort", onParentSignalAbort, { once: true });
+    }
+    const turnSignal = turnAbortController.signal;
+
     try {
-      if (signal?.aborted) {
-        throw signal.reason instanceof Error
-          ? signal.reason
+      if (turnSignal.aborted) {
+        throw turnSignal.reason instanceof Error
+          ? turnSignal.reason
           : new DOMException("Request aborted", "AbortError");
       }
-
-      const state = await ensureAccountReady({
-        connectionId,
-        cookieStr: cookie,
-        proxyOptions,
-        authUser,
-        onCookieRotated,
-        onProfileCookieRefresh,
-        signal,
-      });
 
       const [, suffixLevel] = splitPublicModel(requestedModelId);
       let resolvedModel = resolveAccountModel(requestedModelId, state.accountModels);
@@ -889,6 +1068,18 @@ export class GeminiWebExecutor extends BaseExecutor {
         rawThinkingLevel,
         state.accountModels
       );
+      if (thinkingLevelId === null && suffixLevel && typeof rawThinkingLevel === "string") {
+        const lowerInput = rawThinkingLevel.trim().toLowerCase();
+        if (lowerInput in THINKING_LEVEL_ALIASES) {
+          // OpenCode's background title/compaction agents send generic `reasoning_effort: "low"`
+          // even against a suffix-pinned `-medium`/`-high` model. Clamp to the pinned suffix level.
+          thinkingLevelId = resolveThinkingLevelId(
+            requestedModelId,
+            suffixLevel.charAt(0).toUpperCase() + suffixLevel.slice(1),
+            state.accountModels
+          );
+        }
+      }
       if (thinkingLevelId === null) {
         if (rawThinkingLevel !== null && rawThinkingLevel !== undefined) {
           const selectable = getThinkingLevelsForModel(requestedModelId, state.accountModels)
@@ -921,10 +1112,15 @@ export class GeminiWebExecutor extends BaseExecutor {
 
       const nonSystemMessages = getNonSystemMessages(messages);
       const systemHash = computeSystemFingerprint(messages);
-      const toolsHash = computeToolsFingerprint(normalizedBody.tools);
-      const multiTurn = isMultiTurnBody(requestBody);
-      const hasRequestedTools =
+      const toolChoiceInfo = parseToolChoiceDirective(normalizedBody.tool_choice);
+      const rawHasRequestedTools =
         Array.isArray(normalizedBody.tools) && normalizedBody.tools.length > 0;
+      const hasRequestedTools = rawHasRequestedTools && toolChoiceInfo.mode !== "none";
+      const effectiveToolsBody = hasRequestedTools
+        ? normalizedBody
+        : { ...normalizedBody, tools: undefined };
+      const toolsHash = computeToolsFingerprint(hasRequestedTools ? normalizedBody.tools : null);
+      const multiTurn = isMultiTurnBody(requestBody);
 
       const historyCleanupMode = normalizeHistoryCleanupMode(
         requestBody.history_cleanup ??
@@ -981,10 +1177,20 @@ export class GeminiWebExecutor extends BaseExecutor {
       const prepareTurnExecution = async (forceFull = false) => {
         const explicitConv =
           !forceFull && !isEphemeralTurn ? requestBody.conversation || null : null;
+        const storedConversation =
+          !forceFull && !isEphemeralTurn && !explicitConv
+            ? getConversationState(sessionKey, connectionId, requestedModelId, requestBody)
+            : null;
+        const deltaCooldownActive = !forceFull && !explicitConv && isDeltaCooldownActive(state);
+        if (deltaCooldownActive && storedConversation) {
+          log?.debug?.(
+            "GEMINI-WEB",
+            "Skipping delta (account delta cooldown active)"
+          );
+        }
         const savedConversation =
           !forceFull && !isEphemeralTurn
-            ? explicitConv ||
-              getConversationState(sessionKey, connectionId, requestedModelId, requestBody)
+            ? explicitConv || (deltaCooldownActive ? null : storedConversation)
             : null;
 
         let sessionMode = "full";
@@ -1023,15 +1229,20 @@ export class GeminiWebExecutor extends BaseExecutor {
               hasTools,
               toolNonce: activeToolNonce,
               requestedTools,
+              toolChoice: normalizedBody.tool_choice,
             });
           } else {
-            const prepared = prepareToolMessages(normalizedBody, messages);
+            const prepared = prepareToolMessages(effectiveToolsBody, messages);
             hasTools = prepared.hasTools;
             requestedTools = prepared.requestedTools;
             activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
             turnAttachments = extractAttachmentsFromMessages(nonSystemMessages);
             prompt = hasTools
-              ? buildGeminiToolPrompt(prepared.effectiveMessages, { toolNonce: activeToolNonce })
+              ? buildGeminiToolPrompt(prepared.effectiveMessages, {
+                  toolNonce: activeToolNonce,
+                  requestedTools,
+                  toolChoice: normalizedBody.tool_choice,
+                })
               : buildGeminiPrompt(messages);
           }
         } else if (!forceFull && savedConversation && multiTurn) {
@@ -1104,6 +1315,7 @@ export class GeminiWebExecutor extends BaseExecutor {
                 toolNonce: activeToolNonce,
                 requestedTools,
                 goalAnchor,
+                toolChoice: normalizedBody.tool_choice,
               });
             }
           }
@@ -1116,19 +1328,32 @@ export class GeminiWebExecutor extends BaseExecutor {
           }
           const handoffMessages = multiTurn ? compactHandoffMessages(messages).messages : messages;
           const taskAnchor = multiTurn ? buildActiveTaskAnchor(messages) : "";
-          const prepared = prepareToolMessages(normalizedBody, handoffMessages);
+          const prepared = prepareToolMessages(effectiveToolsBody, handoffMessages);
           hasTools = prepared.hasTools;
           requestedTools = prepared.requestedTools;
           activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
           turnAttachments = extractAttachmentsFromMessages(messages).slice(
             -MAX_HANDOFF_ATTACHMENTS
           );
-          prompt = hasTools
-            ? buildGeminiToolPrompt(prepared.effectiveMessages, {
-                toolNonce: activeToolNonce,
-                taskAnchor,
-              })
-            : buildGeminiPrompt(handoffMessages, { taskAnchor });
+          if (hasTools) {
+            prompt = buildGeminiToolPrompt(prepared.effectiveMessages, {
+              toolNonce: activeToolNonce,
+              taskAnchor,
+              requestedTools,
+              toolChoice: normalizedBody.tool_choice,
+            });
+          } else if (
+            toolChoiceInfo.mode === "none" &&
+            handoffMessages.some(
+              (m) => m?.role === "tool" || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0)
+            )
+          ) {
+            prompt = `${buildGeminiToolPrompt(handoffMessages, {
+              taskAnchor,
+            })}\n\n[Tool calling is disabled for this turn (tool_choice=none). Answer directly in plain text without emitting any <tool> blocks.]`;
+          } else {
+            prompt = buildGeminiPrompt(handoffMessages, { taskAnchor });
+          }
         }
 
         if (!prompt && turnAttachments.length > 0) {
@@ -1158,21 +1383,33 @@ export class GeminiWebExecutor extends BaseExecutor {
           expandedThinking,
           authUser,
           proxyOptions,
-          signal,
+          signal: turnSignal,
           softRetries: requestBody.soft_retries ?? 1,
           maxAuthRetries: requestBody.max_retries ?? 1,
           turnSettleMs: requestBody._turnSettleMs,
           handshakeDelayMs: requestBody._handshakeDelayMs,
           pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
-          firstResponseTimeoutMs: requestBody._firstResponseTimeoutMs,
+          firstResponseTimeoutMs:
+            requestBody._firstResponseTimeoutMs !== undefined
+              ? requestBody._firstResponseTimeoutMs
+              : sessionMode === "delta" || sessionMode === "stateful"
+                ? thinkingLevelId === 2 || expandedThinking
+                  ? 30000
+                  : 15000
+                : thinkingLevelId === 2 || expandedThinking
+                  ? 45000
+                  : 25000,
+          thoughtIdleTimeoutMs: requestBody._thoughtIdleTimeoutMs,
           streamTimeoutMs: requestBody._streamTimeoutMs,
           quietAfterContentMs: requestBody._quietAfterContentMs,
+          maxPollReconnects: requestBody._maxPollReconnects,
+          rpcStepTimeoutMs: requestBody._rpcStepTimeoutMs,
         });
 
         return {
           sessionMode,
           activeConversation,
-          previousCid: savedConversation?.cid || null,
+          previousCid: storedConversation?.cid || null,
           prompt,
           attachments: turnAttachments,
           hasTools,
@@ -1185,21 +1422,38 @@ export class GeminiWebExecutor extends BaseExecutor {
       let plan = await prepareTurnExecution(false);
       let iterator = plan.turnGenerator[Symbol.asyncIterator]();
       let firstStep;
+      const allowPreContentRetry = requestBody._preContentRetries !== 0;
+
+      const retryPrepare = async (forceFull) => {
+        if (typeof iterator.return === "function") {
+          await iterator.return().catch(() => {});
+        }
+        plan = await prepareTurnExecution(forceFull);
+        iterator = plan.turnGenerator[Symbol.asyncIterator]();
+        return iterator.next();
+      };
+
       try {
         firstStep = await iterator.next();
       } catch (turnErr) {
         if (
           plan.sessionMode === "delta" &&
           isRecoverableDeltaSessionError(turnErr) &&
-          !signal?.aborted
+          !turnSignal.aborted
         ) {
-          if (typeof iterator.return === "function") {
-            await iterator.return().catch(() => {});
+          if (turnErr?.status === 504) {
+            recordDeltaTimeout(state);
           }
           clearConnectionConversationState(sessionKey, connectionId, requestBody);
-          plan = await prepareTurnExecution(true);
-          iterator = plan.turnGenerator[Symbol.asyncIterator]();
-          firstStep = await iterator.next();
+          firstStep = await retryPrepare(true);
+        } else if (
+          plan.sessionMode === "full" &&
+          allowPreContentRetry &&
+          !turnSignal.aborted &&
+          (turnErr?.status === 504 ||
+            (turnErr?.status === 502 && /without a response/i.test(String(turnErr?.message || ""))))
+        ) {
+          firstStep = await retryPrepare(true);
         } else {
           throw turnErr;
         }
@@ -1269,6 +1523,25 @@ export class GeminiWebExecutor extends BaseExecutor {
         hasTools,
       };
 
+      const invalidatedCids = new Set();
+      const invalidateCorruptSessionCid = (cidToClean, reason) => {
+        clearConnectionConversationState(sessionKey, connectionId, requestBody);
+        if (
+          cidToClean &&
+          (historyCleanupMode !== "off" || explicitEphemeralFlag) &&
+          !invalidatedCids.has(cidToClean)
+        ) {
+          invalidatedCids.add(cidToClean);
+          scheduleImmediateCidCleanup({
+            cid: cidToClean,
+            connectionId,
+            authUser,
+            reason,
+            proxyOptions,
+          }).catch(() => {});
+        }
+      };
+
       const persistIds = (ids, eventShouldCleanup = false) => {
         if (!ids?.cid) return;
         const needsCleanup = Boolean(
@@ -1318,141 +1591,423 @@ export class GeminiWebExecutor extends BaseExecutor {
       };
 
       // Tool emulation mode buffers the full reply and parses `<tool>{...}</tool>` blocks.
+      const keepaliveIntervalMs =
+        Number.isFinite(requestBody._keepaliveIntervalMs)
+          ? requestBody._keepaliveIntervalMs
+          : SSE_KEEPALIVE_INTERVAL_MS;
+
       if (hasTools) {
-        let fullText = "";
-        let fullReasoning = "";
-        let answeredModelName = null;
-        let finalCid = activeConversation?.cid || null;
-        let finalIds = null;
-        const consumeToolEvent = (event) => {
-          if (!event) return;
-          if (event.shouldCleanupCid) {
-            shouldCleanupAfterTurn = true;
-          }
-          if (event.answeredModelName && !answeredModelName) {
-            answeredModelName = event.answeredModelName;
-          }
-          if (event.cid && !finalCid) {
-            finalCid = event.cid;
-          }
-          if (event.type === "reasoning" && event.delta) {
-            fullReasoning += event.delta;
-          } else if (event.type === "text" && event.delta) {
-            fullText += event.delta;
-          } else if (event.type === "ids") {
-            finalIds = event.ids;
-            if (event.ids?.answered_model_name) {
-              answeredModelName = event.ids.answered_model_name;
-            }
-            if (event.ids?.cid) {
-              finalCid = event.ids.cid;
-            }
-            persistIds(event.ids, event.shouldCleanupCid);
-          }
-        };
+        const earlyAnsweredModel =
+          firstStep?.value?.answeredModelName ||
+          firstStep?.value?.ids?.answered_model_name ||
+          null;
+        const earlyCid =
+          firstStep?.value?.cid ||
+          firstStep?.value?.ids?.cid ||
+          activeConversation?.cid ||
+          null;
+        const earlyEphemeral =
+          firstStep?.value?.shouldCleanupCid || (isEphemeralTurn && !wantsTemporaryFlag)
+            ? "cleanup"
+            : isEphemeralTurn
+              ? "temporary"
+              : null;
 
-        try {
-          if (!firstStep.done) {
-            consumeToolEvent(firstStep.value);
-            while (true) {
-              const next = await iterator.next();
-              if (next.done) break;
-              consumeToolEvent(next.value);
+        const runToolTurnAndRepair = async () => {
+          let fullText = "";
+          let fullReasoning = "";
+          let answeredModelName = earlyAnsweredModel;
+          let finalCid = earlyCid;
+          let finalIds = null;
+          let turnSafetyBlocked = false;
+          const consumeToolEvent = (event) => {
+            if (!event) return;
+            if (event.shouldCleanupCid) {
+              shouldCleanupAfterTurn = true;
             }
-          }
-        } finally {
-          if (typeof iterator.return === "function") {
-            await iterator.return().catch(() => {});
-          }
-        }
-
-        // 1x Auto-Repair when the model attempted a `<tool>` invocation with broken/truncated JSON
-        let toolRepaired = false;
-        if (
-          requestBody.tool_repair !== false &&
-          hasMalformedToolBlock(fullText, requestedTools) &&
-          finalIds?.cid &&
-          finalIds?.rid &&
-          finalIds?.rcid &&
-          !signal?.aborted
-        ) {
-          try {
-            const nonceClause = activeToolNonce ? `, "_nonce": "${activeToolNonce}"` : "";
-            const repairPrompt = `Your previous <tool> block had invalid or truncated JSON and could not be parsed. Re-emit ONLY the valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) with valid JSON syntax and nothing else.`;
-            const repairStream = runGeminiWebChatTurn({
-              state,
-              refreshMetadataFn,
-              prompt: repairPrompt,
-              model: resolvedModel,
-              conversation: finalIds,
-              language: requestBody.language || "en",
-              uploads: null,
-              thinkingLevelId,
-              expandedThinking,
-              authUser,
-              proxyOptions,
-              signal,
-              softRetries: 0,
-              maxAuthRetries: 0,
-              turnSettleMs: requestBody._turnSettleMs,
-              handshakeDelayMs: requestBody._handshakeDelayMs,
-              pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
-              streamTimeoutMs: requestBody._streamTimeoutMs,
-              quietAfterContentMs: requestBody._quietAfterContentMs,
-            });
-
-            let repairedText = "";
-            let repairedReasoning = "";
-            let repairedIds = null;
-            let repairedAnsweredModel = null;
-            for await (const repEvent of repairStream) {
-              if (!repEvent) continue;
-              if (repEvent.answeredModelName && !repairedAnsweredModel) {
-                repairedAnsweredModel = repEvent.answeredModelName;
+            if (event.answeredModelName && !answeredModelName) {
+              answeredModelName = event.answeredModelName;
+            }
+            if (event.cid && !finalCid) {
+              finalCid = event.cid;
+            }
+            if (event.type === "safety_blocked") {
+              turnSafetyBlocked = true;
+            } else if (event.type === "reasoning" && event.delta) {
+              fullReasoning += event.delta;
+            } else if (event.type === "text" && event.delta) {
+              fullText += event.delta;
+              if (!turnSafetyBlocked && extractGeminiSafetyBlockNotice(fullText).matched) {
+                turnSafetyBlocked = true;
               }
-              if (repEvent.type === "reasoning" && repEvent.delta) {
-                repairedReasoning += repEvent.delta;
-              } else if (repEvent.type === "text" && repEvent.delta) {
-                repairedText += repEvent.delta;
-              } else if (repEvent.type === "ids") {
-                repairedIds = repEvent.ids;
-                if (repEvent.ids?.answered_model_name) {
-                  repairedAnsweredModel = repEvent.ids.answered_model_name;
+            } else if (event.type === "ids") {
+              finalIds = event.ids;
+              if (event.ids?.answered_model_name) {
+                answeredModelName = event.ids.answered_model_name;
+              }
+              if (event.ids?.cid) {
+                finalCid = event.ids.cid;
+              }
+              if (!turnSafetyBlocked) {
+                persistIds(event.ids, event.shouldCleanupCid);
+              }
+            }
+          };
+
+          try {
+            if (!firstStep.done) {
+              consumeToolEvent(firstStep.value);
+              while (true) {
+                const next = await iterator.next();
+                if (next.done) break;
+                consumeToolEvent(next.value);
+              }
+            }
+            if (plan.sessionMode === "delta" && (fullText || finalIds)) {
+              recordDeltaSuccess(state);
+            }
+          } finally {
+            if (typeof iterator.return === "function") {
+              await iterator.return().catch(() => {});
+            }
+          }
+
+          if (!turnSafetyBlocked && extractGeminiSafetyBlockNotice(fullText).matched) {
+            turnSafetyBlocked = true;
+          }
+
+          // 1x Auto-Repair when tool calls are malformed/partial, fail required schema fields,
+          // violate forced `tool_choice`, or falsely refuse client tool availability.
+          // Skip repair if Gemini's safety filter blocked the turn mid-response.
+          let toolRepaired = false;
+          const inspection = inspectToolCallExtraction(fullText, requestedTools);
+          const extractedCalls = Array.isArray(inspection.parsed?.toolCalls)
+            ? inspection.parsed.toolCalls
+            : [];
+          const hasExtractedCalls = extractedCalls.length > 0;
+          const forcedMissing =
+            (toolChoiceInfo.mode === "required" && !hasExtractedCalls) ||
+            (toolChoiceInfo.mode === "function" &&
+              (!hasExtractedCalls ||
+                !extractedCalls.some((tc) => tc?.function?.name === toolChoiceInfo.forcedToolName)));
+
+          let repairReason = null;
+          if (hasMalformedToolBlock(fullText, requestedTools) || inspection.hasRemainingRawToolMarkup) {
+            repairReason = "malformed_or_partial";
+          } else if (inspection.schemaErrors.length > 0) {
+            repairReason = "schema_invalid";
+          } else if (forcedMissing) {
+            repairReason = "tool_choice_missed";
+          } else if (!hasExtractedCalls && looksLikeLocalToolRefusal(fullText)) {
+            repairReason = "capability_refusal";
+          }
+
+          const repairConversation =
+            finalIds?.cid && finalIds?.rid && finalIds?.rcid
+              ? finalIds
+              : finalCid && activeConversation?.cid === finalCid && activeConversation?.rid
+                ? activeConversation
+                : null;
+          const useOneShotFullRepair = isDeltaCooldownActive(state) || !repairConversation;
+
+          if (
+            requestBody.tool_repair !== false &&
+            !turnSafetyBlocked &&
+            repairReason &&
+            (repairConversation || useOneShotFullRepair) &&
+            !turnSignal.aborted
+          ) {
+            let usedDeltaRepair = false;
+            try {
+              const nonceClause = activeToolNonce ? `, "_nonce": "${activeToolNonce}"` : "";
+              const rosterHint = buildCompactToolRoster(requestedTools);
+              let repairInstruction = `Your previous <tool> block had invalid or truncated JSON and could not be parsed. Re-emit ONLY the valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) with valid JSON syntax (no markdown fences, no extra } before "_nonce", and no escaped tags).`;
+              if (repairReason === "schema_invalid") {
+                const errSummary = inspection.schemaErrors
+                  .map((e) => `${e.name || "tool"}: ${e.error}`)
+                  .join("; ");
+                repairInstruction = `Your previous <tool> call(s) missed required parameter(s) (${errSummary}). ${rosterHint}\nRe-emit ONLY complete valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) with every required field included.`;
+              } else if (repairReason === "tool_choice_missed") {
+                const reqTarget = toolChoiceInfo.forcedToolName
+                  ? `tool "${toolChoiceInfo.forcedToolName}"`
+                  : "at least one available client tool";
+                repairInstruction = `tool_choice requires invoking ${reqTarget} in this turn. ${rosterHint}\nRespond with ONLY valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) and nothing else.`;
+              } else if (repairReason === "capability_refusal") {
+                repairInstruction = `Do NOT claim you lack access to local files or commands: the client machine executes your <tool> calls automatically. ${rosterHint}\nEmit ONLY valid <tool>{"name": "<tool_name>", "arguments": { ... }${nonceClause}}</tool> block(s) right now to continue the user's task.`;
+              }
+
+              const repairPrompt = useOneShotFullRepair
+                ? [
+                    fullText
+                      ? `Previous malformed output:\n${fullText.slice(0, 4000)}`
+                      : "",
+                    repairInstruction,
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n")
+                : repairInstruction;
+              usedDeltaRepair = !useOneShotFullRepair;
+
+              const repairStream = runGeminiWebChatTurn({
+                state,
+                refreshMetadataFn,
+                prompt: repairPrompt,
+                model: resolvedModel,
+                conversation: useOneShotFullRepair ? null : repairConversation,
+                temporary: false,
+                language: requestBody.language || "en",
+                uploads: null,
+                thinkingLevelId,
+                expandedThinking,
+                authUser,
+                proxyOptions,
+                signal: turnSignal,
+                softRetries: 0,
+                maxAuthRetries: 0,
+                turnSettleMs: requestBody._turnSettleMs,
+                handshakeDelayMs: requestBody._handshakeDelayMs,
+                pollConnectTimeoutMs: requestBody._pollConnectTimeoutMs,
+                firstResponseTimeoutMs:
+                  requestBody._firstResponseTimeoutMs !== undefined
+                    ? requestBody._firstResponseTimeoutMs
+                    : thinkingLevelId === 2 || expandedThinking
+                      ? 25000
+                      : 15000,
+                streamTimeoutMs:
+                  requestBody._streamTimeoutMs !== undefined
+                    ? requestBody._streamTimeoutMs
+                    : Math.min(DEFAULT_STREAM_TIMEOUT_MS, 60000),
+                quietAfterContentMs: requestBody._quietAfterContentMs,
+                maxPollReconnects: requestBody._maxPollReconnects,
+                rpcStepTimeoutMs: requestBody._rpcStepTimeoutMs,
+              });
+
+              let repairedText = "";
+              let repairedReasoning = "";
+              let repairedIds = null;
+              let repairedAnsweredModel = null;
+              for await (const repEvent of repairStream) {
+                if (!repEvent) continue;
+                if (repEvent.answeredModelName && !repairedAnsweredModel) {
+                  repairedAnsweredModel = repEvent.answeredModelName;
+                }
+                if (repEvent.type === "reasoning" && repEvent.delta) {
+                  repairedReasoning += repEvent.delta;
+                } else if (repEvent.type === "text" && repEvent.delta) {
+                  repairedText += repEvent.delta;
+                } else if (repEvent.type === "ids") {
+                  repairedIds = repEvent.ids;
+                  if (repEvent.ids?.answered_model_name) {
+                    repairedAnsweredModel = repEvent.ids.answered_model_name;
+                  }
                 }
               }
-            }
 
-            const parsedRepair = parseToolCallsFromText(repairedText, "probe", requestedTools);
-            if (Array.isArray(parsedRepair.toolCalls) && parsedRepair.toolCalls.length > 0) {
-              fullText = repairedText;
-              if (repairedReasoning) {
-                fullReasoning = fullReasoning
-                  ? `${fullReasoning}\n\n${repairedReasoning}`
-                  : repairedReasoning;
+              if (usedDeltaRepair && (repairedText || repairedIds)) {
+                recordDeltaSuccess(state);
               }
-              if (repairedAnsweredModel) {
-                answeredModelName = repairedAnsweredModel;
+
+              const repInspect = inspectToolCallExtraction(repairedText, requestedTools);
+              const repCalls = Array.isArray(repInspect.parsed?.toolCalls)
+                ? repInspect.parsed.toolCalls
+                : [];
+              const repMatchesForced =
+                toolChoiceInfo.mode !== "function" ||
+                repCalls.some((tc) => tc?.function?.name === toolChoiceInfo.forcedToolName);
+              const prevScore =
+                extractedCalls.length -
+                (inspection.hasRemainingRawToolMarkup ? 2 : 0) -
+                inspection.schemaErrors.length;
+              const repScore =
+                repCalls.length -
+                (repInspect.hasRemainingRawToolMarkup ? 2 : 0) -
+                repInspect.schemaErrors.length;
+              const shouldAcceptRepair =
+                repCalls.length > 0 &&
+                repMatchesForced &&
+                ((!repInspect.hasRemainingRawToolMarkup && repInspect.schemaErrors.length === 0) ||
+                  repScore > prevScore);
+
+              if (shouldAcceptRepair) {
+                fullText = repairedText;
+                if (repairedReasoning) {
+                  fullReasoning = fullReasoning
+                    ? `${fullReasoning}\n\n${repairedReasoning}`
+                    : repairedReasoning;
+                }
+                if (repairedAnsweredModel) {
+                  answeredModelName = repairedAnsweredModel;
+                }
+                if (repairedIds?.cid) {
+                  if (useOneShotFullRepair) {
+                    if (historyCleanupMode !== "off" || explicitEphemeralFlag) {
+                      scheduleImmediateCidCleanup({
+                        cid: repairedIds.cid,
+                        connectionId,
+                        authUser,
+                        reason: "repair_oneshot",
+                        proxyOptions,
+                      }).catch(() => {});
+                    }
+                  } else {
+                    finalCid = repairedIds.cid;
+                    persistIds(repairedIds);
+                  }
+                }
+                toolRepaired = true;
+              } else if (useOneShotFullRepair && repairedIds?.cid) {
+                if (historyCleanupMode !== "off" || explicitEphemeralFlag) {
+                  scheduleImmediateCidCleanup({
+                    cid: repairedIds.cid,
+                    connectionId,
+                    authUser,
+                    reason: "repair_oneshot",
+                    proxyOptions,
+                  }).catch(() => {});
+                }
               }
-              if (repairedIds?.cid) {
-                finalCid = repairedIds.cid;
-                persistIds(repairedIds);
+            } catch (repairErr) {
+              if (usedDeltaRepair && repairErr?.status === 504) {
+                recordDeltaTimeout(state);
               }
-              toolRepaired = true;
+              log?.warn?.(
+                "GEMINI-WEB",
+                `Tool JSON auto-repair skipped after error: ${repairErr?.message || repairErr}`
+              );
             }
-          } catch (repairErr) {
-            log?.warn?.(
-              "GEMINI-WEB",
-              `Tool JSON auto-repair skipped after error: ${repairErr?.message || repairErr}`
+          }
+
+          const finalInspection = toolRepaired
+            ? inspectToolCallExtraction(fullText, requestedTools)
+            : inspection;
+          if (!turnSafetyBlocked && extractGeminiSafetyBlockNotice(fullText).matched) {
+            turnSafetyBlocked = true;
+          }
+          if (turnSafetyBlocked || finalInspection.hasRemainingRawToolMarkup) {
+            invalidateCorruptSessionCid(
+              finalCid,
+              turnSafetyBlocked ? "safety_blocked" : "partial_tool_truncation"
             );
           }
+
+          return { fullText, fullReasoning, answeredModelName, finalCid, toolRepaired };
+        };
+
+        if (stream) {
+          const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
+          const created = Math.floor(Date.now() / 1000);
+          const encoder = new TextEncoder();
+          let writer = null;
+
+          const readable = new ReadableStream(
+            {
+              async start(controller) {
+                writer = createSafeSseWriter(controller, encoder);
+                writer.startKeepalive(keepaliveIntervalMs);
+                try {
+                  const { fullText, fullReasoning } = await runToolTurnAndRepair();
+                  if (writer.isClosed() || turnSignal.aborted) {
+                    writer.close();
+                    return;
+                  }
+                  const toolResponse = await buildGeminiToolResponse(
+                    fullText,
+                    requestedTools,
+                    true,
+                    requestedModelId,
+                    cid,
+                    created,
+                    prompt,
+                    fullReasoning
+                  );
+                  writer.stopKeepalive();
+                  const reader = toolResponse.body?.getReader?.();
+                  if (reader) {
+                    const textDecoder = new TextDecoder("utf-8");
+                    try {
+                      while (!writer.isClosed()) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        const text =
+                          typeof value === "string"
+                            ? value
+                            : textDecoder.decode(value, { stream: true });
+                        if (text) writer.enqueue(text);
+                      }
+                      const tail = textDecoder.decode();
+                      if (tail) writer.enqueue(tail);
+                    } finally {
+                      try {
+                        reader.releaseLock();
+                      } catch {
+                        /* ignore */
+                      }
+                    }
+                  } else {
+                    const bodyText = await toolResponse.text().catch(() => "");
+                    if (bodyText) writer.enqueue(bodyText);
+                  }
+                  writer.close();
+                } catch (streamErr) {
+                  log?.warn?.(
+                    "GEMINI-WEB",
+                    `Tool stream interrupted: ${streamErr?.message || streamErr}`
+                  );
+                  writer?.stopKeepalive();
+                  writer?.enqueue(
+                    `data: ${JSON.stringify({
+                      error: { message: streamErr?.message || "gemini-web stream failed" },
+                    })}\n\n`
+                  );
+                  writer?.enqueue(SSE_DONE);
+                  writer?.close();
+                } finally {
+                  writer?.stopKeepalive();
+                  if (signal) signal.removeEventListener("abort", onParentSignalAbort);
+                  if (typeof iterator.return === "function") {
+                    await iterator.return().catch(() => {});
+                  }
+                  endTurn();
+                }
+              },
+              async cancel() {
+                writer?.markClosed();
+                turnAbortController.abort();
+                if (signal) signal.removeEventListener("abort", onParentSignalAbort);
+                endTurn();
+              },
+            },
+            { highWaterMark: 16384 }
+          );
+
+          streamOwnedTurn = true;
+          return {
+            response: new Response(readable, {
+              status: 200,
+              headers: {
+                ...SSE_HEADERS_NO_BUFFER,
+                ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid, earlyEphemeral),
+              },
+            }),
+            url: PROCESS_SESSION_URL,
+            headers: MASKED_LOG_HEADERS,
+            transformedBody: safeTransformedBody,
+          };
         }
 
+        const {
+          fullText,
+          fullReasoning,
+          answeredModelName,
+          finalCid,
+          toolRepaired,
+        } = await runToolTurnAndRepair();
         const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);
         const toolResponse = await buildGeminiToolResponse(
           fullText,
           requestedTools,
-          Boolean(stream),
+          false,
           requestedModelId,
           cid,
           created,
@@ -1494,70 +2049,125 @@ export class GeminiWebExecutor extends BaseExecutor {
         const chunkId = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);
         const encoder = new TextEncoder();
+        let writer = null;
 
         const readable = new ReadableStream(
           {
             async start(controller) {
+              writer = createSafeSseWriter(controller, encoder);
+              writer.startKeepalive(keepaliveIntervalMs);
               let streamedText = "";
               let streamedReasoning = "";
+              let streamSafetyBlocked = false;
+              let streamFinalCid = earlyCid;
               const enqueueEvent = (event) => {
-                if (!event) return;
+                if (!event || writer.isClosed()) return;
                 if (event.shouldCleanupCid) {
                   shouldCleanupAfterTurn = true;
                 }
-                if (event.type === "reasoning" && event.delta) {
+                if (event.cid && !streamFinalCid) {
+                  streamFinalCid = event.cid;
+                }
+                if (event.type === "safety_blocked") {
+                  streamSafetyBlocked = true;
+                } else if (event.type === "reasoning" && event.delta) {
                   streamedReasoning += event.delta;
-                  controller.enqueue(
-                    encoder.encode(
-                      `data: ${JSON.stringify(
-                        formatStreamChunk(
-                          null,
-                          requestedModelId,
-                          null,
-                          event.delta,
-                          chunkId,
-                          created
-                        )
-                      )}\n\n`
-                    )
+                  writer.enqueue(
+                    `data: ${JSON.stringify(
+                      formatStreamChunk(
+                        null,
+                        requestedModelId,
+                        null,
+                        event.delta,
+                        chunkId,
+                        created
+                      )
+                    )}\n\n`
                   );
                 } else if (event.type === "text" && event.delta) {
                   streamedText += event.delta;
-                  controller.enqueue(
-                    encoder.encode(
-                      `data: ${JSON.stringify(
-                        formatStreamChunk(
-                          event.delta,
-                          requestedModelId,
-                          null,
-                          null,
-                          chunkId,
-                          created
-                        )
-                      )}\n\n`
-                    )
+                  if (!streamSafetyBlocked && extractGeminiSafetyBlockNotice(streamedText).matched) {
+                    streamSafetyBlocked = true;
+                  }
+                  writer.enqueue(
+                    `data: ${JSON.stringify(
+                      formatStreamChunk(
+                        event.delta,
+                        requestedModelId,
+                        null,
+                        null,
+                        chunkId,
+                        created
+                      )
+                    )}\n\n`
                   );
                 } else if (event.type === "ids") {
-                  persistIds(event.ids, event.shouldCleanupCid);
+                  if (event.ids?.cid) {
+                    streamFinalCid = event.ids.cid;
+                  }
+                  if (!streamSafetyBlocked) {
+                    persistIds(event.ids, event.shouldCleanupCid);
+                  }
                 }
               };
 
               try {
-                if (!firstStep.done) {
-                  enqueueEvent(firstStep.value);
-                  while (true) {
-                    const next = await iterator.next();
-                    if (next.done) break;
-                    enqueueEvent(next.value);
+                let preTextRetried = false;
+                while (true) {
+                  try {
+                    if (!firstStep.done) {
+                      enqueueEvent(firstStep.value);
+                      while (!writer.isClosed() && !turnSignal.aborted) {
+                        const next = await iterator.next();
+                        if (next.done) break;
+                        enqueueEvent(next.value);
+                      }
+                    }
+                    break;
+                  } catch (innerErr) {
+                    const canMidStreamRetry =
+                      !preTextRetried &&
+                      allowPreContentRetry &&
+                      streamedText === "" &&
+                      !writer.isClosed() &&
+                      !turnSignal.aborted &&
+                      (innerErr?.status === 504 || isRecoverableDeltaSessionError(innerErr));
+                    if (!canMidStreamRetry) {
+                      throw innerErr;
+                    }
+                    preTextRetried = true;
+                    log?.warn?.(
+                      "GEMINI-WEB",
+                      `Retrying stream once before first text token after error: ${innerErr?.message || innerErr}`
+                    );
+                    if (typeof iterator.return === "function") {
+                      await iterator.return().catch(() => {});
+                    }
+                    if (plan.sessionMode === "delta") {
+                      if (innerErr?.status === 504) {
+                        recordDeltaTimeout(state);
+                      }
+                      clearConnectionConversationState(sessionKey, connectionId, requestBody);
+                    }
+                    const nextPlan = await prepareTurnExecution(true);
+                    plan = nextPlan;
+                    iterator = plan.turnGenerator[Symbol.asyncIterator]();
+                    firstStep = await iterator.next();
                   }
                 }
-                const streamUsage = estimateGeminiWebTokens(
-                  prompt,
-                  streamedText,
-                  streamedReasoning
-                );
-                controller.enqueue(
-                  encoder.encode(
+                if (streamSafetyBlocked || extractGeminiSafetyBlockNotice(streamedText).matched) {
+                  invalidateCorruptSessionCid(streamFinalCid, "safety_blocked");
+                } else if (plan.sessionMode === "delta" && streamedText) {
+                  recordDeltaSuccess(state);
+                }
+                if (!writer.isClosed()) {
+                  writer.stopKeepalive();
+                  const streamUsage = estimateGeminiWebTokens(
+                    prompt,
+                    streamedText,
+                    streamedReasoning
+                  );
+                  writer.enqueue(
                     `data: ${JSON.stringify(
                       formatStreamChunk(
                         "",
@@ -1569,43 +2179,47 @@ export class GeminiWebExecutor extends BaseExecutor {
                         streamUsage
                       )
                     )}\n\n`
-                  )
-                );
-                controller.enqueue(encoder.encode(SSE_DONE));
-                controller.close();
+                  );
+                  writer.enqueue(SSE_DONE);
+                }
+                writer.close();
               } catch (streamErr) {
                 log?.warn?.("GEMINI-WEB", `Stream interrupted: ${streamErr?.message || streamErr}`);
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      error: { message: streamErr?.message || "gemini-web stream failed" },
-                    })}\n\n`
-                  )
+                writer?.stopKeepalive();
+                writer?.enqueue(
+                  `data: ${JSON.stringify({
+                    error: { message: streamErr?.message || "gemini-web stream failed" },
+                  })}\n\n`
                 );
-                controller.enqueue(encoder.encode(SSE_DONE));
-                controller.close();
+                writer?.enqueue(SSE_DONE);
+                writer?.close();
               } finally {
+                writer?.stopKeepalive();
+                if (signal) signal.removeEventListener("abort", onParentSignalAbort);
                 if (typeof iterator.return === "function") {
                   await iterator.return().catch(() => {});
                 }
+                endTurn();
               }
             },
             async cancel() {
-              if (typeof iterator.return === "function") {
-                await iterator.return().catch(() => {});
-              }
+              writer?.markClosed();
+              turnAbortController.abort();
+              if (signal) signal.removeEventListener("abort", onParentSignalAbort);
+              endTurn();
             },
           },
           { highWaterMark: 16384 }
         );
 
+        streamOwnedTurn = true;
         return {
           response: new Response(readable, {
             status: 200,
-              headers: {
-                ...SSE_HEADERS_NO_BUFFER,
-                ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid, earlyEphemeral),
-              },
+            headers: {
+              ...SSE_HEADERS_NO_BUFFER,
+              ...buildGeminiDiagnosticHeaders(earlyAnsweredModel, earlyCid, earlyEphemeral),
+            },
           }),
           url: PROCESS_SESSION_URL,
           headers: MASKED_LOG_HEADERS,
@@ -1618,6 +2232,7 @@ export class GeminiWebExecutor extends BaseExecutor {
       let fullReasoning = "";
       let answeredModelName = null;
       let finalCid = activeConversation?.cid || null;
+      let jsonSafetyBlocked = false;
       const consumeJsonEvent = (event) => {
         if (!event) return;
         if (event.shouldCleanupCid) {
@@ -1629,10 +2244,15 @@ export class GeminiWebExecutor extends BaseExecutor {
         if (event.cid && !finalCid) {
           finalCid = event.cid;
         }
-        if (event.type === "reasoning" && event.delta) {
+        if (event.type === "safety_blocked") {
+          jsonSafetyBlocked = true;
+        } else if (event.type === "reasoning" && event.delta) {
           fullReasoning += event.delta;
         } else if (event.type === "text" && event.delta) {
           fullText += event.delta;
+          if (!jsonSafetyBlocked && extractGeminiSafetyBlockNotice(fullText).matched) {
+            jsonSafetyBlocked = true;
+          }
         } else if (event.type === "ids") {
           if (event.ids?.answered_model_name) {
             answeredModelName = event.ids.answered_model_name;
@@ -1640,7 +2260,9 @@ export class GeminiWebExecutor extends BaseExecutor {
           if (event.ids?.cid) {
             finalCid = event.ids.cid;
           }
-          persistIds(event.ids, event.shouldCleanupCid);
+          if (!jsonSafetyBlocked) {
+            persistIds(event.ids, event.shouldCleanupCid);
+          }
         }
       };
 
@@ -1652,6 +2274,11 @@ export class GeminiWebExecutor extends BaseExecutor {
             if (next.done) break;
             consumeJsonEvent(next.value);
           }
+        }
+        if (jsonSafetyBlocked || extractGeminiSafetyBlockNotice(fullText).matched) {
+          invalidateCorruptSessionCid(finalCid, "safety_blocked");
+        } else if (plan.sessionMode === "delta" && (fullText || finalCid)) {
+          recordDeltaSuccess(state);
         }
       } finally {
         if (typeof iterator.return === "function") {
@@ -1700,6 +2327,11 @@ export class GeminiWebExecutor extends BaseExecutor {
         headers: MASKED_LOG_HEADERS,
         transformedBody: { model: requestedModelId },
       };
+    } finally {
+      if (!streamOwnedTurn) {
+        if (signal) signal.removeEventListener("abort", onParentSignalAbort);
+        endTurn();
+      }
     }
   }
 

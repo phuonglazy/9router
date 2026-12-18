@@ -633,6 +633,12 @@ export function claimMusePendingDeletes(limit = 5) {
   return claimed;
 }
 
+export function releaseMusePendingDelete(sessionId) {
+  const cleanId = typeof sessionId === "string" ? sessionId.trim().toLowerCase() : "";
+  if (!cleanId) return false;
+  return inFlightDeletes.delete(cleanId);
+}
+
 export function completeMusePendingDelete(sessionId) {
   const cleanId = typeof sessionId === "string" ? sessionId.trim().toLowerCase() : "";
   inFlightDeletes.delete(cleanId);

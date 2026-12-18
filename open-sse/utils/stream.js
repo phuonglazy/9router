@@ -329,6 +329,10 @@ export function createSSEStream(options = {}) {
 
         // Translate mode
         if (!trimmed) continue;
+        if (trimmed.startsWith(":") && sourceFormat !== FORMATS.OLLAMA) {
+          controller.enqueue(sharedEncoder.encode(`${trimmed}\n\n`));
+          continue;
+        }
 
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;

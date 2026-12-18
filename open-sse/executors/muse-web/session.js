@@ -248,12 +248,43 @@ async function readJsonSafe(response) {
   return {};
 }
 
-function buildEffectiveSignal(signal, timeoutMs) {
-  if (signal) return signal;
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && typeof AbortSignal?.timeout === "function") {
-    return AbortSignal.timeout(timeoutMs);
+export function createCombinedTimeoutSignal(signal, timeoutMs, timeoutMessage = "muse.ai request timed out") {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => {
+    controller.abort(signal?.reason || new DOMException("Aborted", "AbortError"));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason || new DOMException("Aborted", "AbortError"));
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
   }
-  return undefined;
+
+  let timer = null;
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        timedOut = true;
+        controller.abort(new MuseWebTimeoutError(timeoutMessage));
+      }
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut && !signal?.aborted,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener?.("abort", onParentAbort);
+    },
+  };
 }
 
 /**
@@ -269,6 +300,7 @@ export async function renewSession(
   rawCookieHeader,
   {
     wakeVm = true,
+    wakeOnlyIfNotRunning = false,
     confirmVmRunning = true,
     confirmSeconds = 12,
     pollIntervalMs = 2000,
@@ -309,6 +341,7 @@ export async function renewSession(
     cookieHeaderOf(Object.entries(jar).map(([name, value]) => ({ name, value })));
 
   let response;
+  const sessionSig = createCombinedTimeoutSignal(signal, timeoutMs, "muse.ai session endpoint timed out");
   try {
     response = await museFetch(
       SESSION_API,
@@ -320,13 +353,18 @@ export async function renewSession(
           Accept: "application/json",
           Cookie: currentJarHeader(),
         },
-        signal: buildEffectiveSignal(signal, timeoutMs),
+        signal: sessionSig.signal,
       },
       proxyOptions
     );
   } catch (error) {
+    if (sessionSig.wasTimedOut()) {
+      throw new MuseWebTimeoutError(`muse.ai session endpoint timed out after ${timeoutMs}ms`);
+    }
     if (signal?.aborted) throw error;
     throw new MuseWebUpstreamError(`muse.ai session endpoint unreachable: ${error.message}`);
+  } finally {
+    sessionSig.cleanup();
   }
 
   if (response.status === 401 || response.status === 403) {
@@ -347,7 +385,14 @@ export async function renewSession(
     vm_state: bodyJson.vm_state,
   };
 
-  if (wakeVm && meta.vm_id && meta.vm_state !== "DISABLED") {
+  const shouldWake =
+    wakeVm &&
+    meta.vm_id &&
+    meta.vm_state !== "DISABLED" &&
+    (!wakeOnlyIfNotRunning || (meta.vm_state && meta.vm_state !== "RUNNING"));
+
+  if (shouldWake) {
+    const wakeSig = createCombinedTimeoutSignal(signal, timeoutMs, "muse.ai VM wake timed out");
     try {
       const wake = await museFetch(
         VM_WAKE_API,
@@ -365,7 +410,7 @@ export async function renewSession(
             retry_count: 0,
             connect_attempt_id: randomUUID(),
           }),
-          signal: buildEffectiveSignal(signal, timeoutMs),
+          signal: wakeSig.signal,
         },
         proxyOptions
       );
@@ -373,6 +418,8 @@ export async function renewSession(
       meta.vm_wake_ok = wake.status >= 200 && wake.status < 300;
     } catch {
       meta.vm_wake_ok = false;
+    } finally {
+      wakeSig.cleanup();
     }
 
     if (confirmVmRunning && Number(confirmSeconds) > 0 && meta.vm_state !== "RUNNING") {
@@ -381,6 +428,7 @@ export async function renewSession(
       while (Date.now() < deadline && meta.vm_state !== "RUNNING") {
         await sleepAbortable(Math.min(stepMs, Math.max(1, deadline - Date.now())), signal);
         if (Date.now() > deadline) break;
+        const pollSig = createCombinedTimeoutSignal(signal, timeoutMs, "muse.ai VM poll timed out");
         try {
           const pollRes = await museFetch(
             SESSION_API,
@@ -392,7 +440,7 @@ export async function renewSession(
                 Accept: "application/json",
                 Cookie: currentJarHeader(),
               },
-              signal: buildEffectiveSignal(signal, timeoutMs),
+              signal: pollSig.signal,
             },
             proxyOptions
           );
@@ -410,6 +458,8 @@ export async function renewSession(
         } catch (pollErr) {
           if (pollErr instanceof MuseWebAuthError || signal?.aborted) throw pollErr;
           break;
+        } finally {
+          pollSig.cleanup();
         }
       }
     }

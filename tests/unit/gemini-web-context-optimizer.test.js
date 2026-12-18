@@ -387,6 +387,47 @@ describe("Gemini Web Long-Context Pro Upgrades (Resilient Delta-Sync, Compaction
       expect(anchor).toContain("Latest completed step: read_file (src/auth.js)");
       expect(anchor).toContain("</active_task_anchor>");
     });
+
+    it("compacts oversized older assistant tool_calls.function.arguments before recentBoundary", () => {
+      const hugeCode = "export const line = 'x';\n".repeat(400);
+      const msgs = [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: "Write app.js" },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "call_big_write",
+              type: "function",
+              function: {
+                name: "write",
+                arguments: JSON.stringify({ filePath: "src/app.js", content: hugeCode }),
+              },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_big_write", content: "OK" },
+        { role: "user", content: "Step 2" },
+        { role: "assistant", content: "Done 2" },
+        { role: "user", content: "Step 3" },
+        { role: "assistant", content: "Done 3" },
+        { role: "user", content: "Step 4" },
+      ];
+      const res = compactHandoffMessages(msgs, {
+        thresholdChars: 500,
+        recentTurnsKeep: 4,
+        oldToolMaxChars: 500,
+        oldToolEdgeChars: 200,
+      });
+      expect(res.compacted).toBe(true);
+      expect(res.stats.truncatedTools).toBe(1);
+      const compactedArgs = JSON.parse(res.messages[2].tool_calls[0].function.arguments);
+      expect(compactedArgs._compacted).toBe(true);
+      expect(compactedArgs.tool).toBe("write");
+      expect(compactedArgs.filePath).toBe("src/app.js");
+      expect(compactedArgs.omittedChars).toBeGreaterThan(1000);
+    });
   });
 
   describe("3. Disk Persistence for sessionStore (12h TTL & Zero Sensitive Data)", () => {
@@ -583,7 +624,7 @@ describe("Gemini Web Long-Context Pro Upgrades (Resilient Delta-Sync, Compaction
       });
       expect(repairedJson.choices[0].message.reasoning_content).toBe("Editing src/a.js");
 
-      // Case B: When repair attempt also fails to parse, fail-safe returns HTTP 200 with original text (never 500!)
+      // Case B: When repair attempt also fails to parse, fail-safe returns HTTP 200 without leaking raw <tool> JSON (never 500!)
       const unrepairableRes = await executor.execute({
         model: "gemini-4-neon",
         body: {
@@ -601,7 +642,8 @@ describe("Gemini Web Long-Context Pro Upgrades (Resilient Delta-Sync, Compaction
       expect(unrepairableRes.response.headers.get("x-9router-gemini-tool-repaired")).toBeNull();
       const fallbackJson = await unrepairableRes.response.json();
       expect(fallbackJson.choices[0].finish_reason).toBe("stop");
-      expect(fallbackJson.choices[0].message.content).toBe("<tool>{still_broken");
+      expect(fallbackJson.choices[0].message.content).not.toContain("<tool");
+      expect(fallbackJson.choices[0].message.content).toContain("Phản hồi gọi công cụ bị cắt dở hoặc không hợp lệ");
     });
 
     it("injects Periodic Goal Anchor on every 12th delta turn (turnIndex 11 -> 12) and omits it on intermediate delta turns", async () => {

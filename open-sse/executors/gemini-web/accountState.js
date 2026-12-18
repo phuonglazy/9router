@@ -98,11 +98,23 @@ export function getOrCreateAccountState(connectionId, cookieStr = "") {
       state.accountModels = {};
       state.modelsFetchedAt = 0;
       state.modeOverrides?.clear();
+      state.rotatedCookies = new Map();
+      state.rotatedSidts = null;
       state.lastRotatedAt = Date.now();
+      state.consecutiveDeltaTimeouts = 0;
+      state.deltaCooldownUntil = 0;
     } else if (incomingMap.size > 0) {
-      // Merge incoming cookies while preserving a freshly rotated __Secure-1PSIDTS in memory
+      // Merge incoming cookies while preserving all freshly rotated cookies in memory
+      const rotatedCookies = state.rotatedCookies;
       const rotatedSidts = state.rotatedSidts;
       state.cookieMap = incomingMap;
+      if (rotatedCookies instanceof Map) {
+        for (const [cName, cVal] of rotatedCookies.entries()) {
+          if (cVal) {
+            state.cookieMap.set(cName, cVal);
+          }
+        }
+      }
       if (rotatedSidts) {
         state.cookieMap.set("__Secure-1PSIDTS", rotatedSidts);
       }
@@ -122,6 +134,8 @@ export function getOrCreateAccountState(connectionId, cookieStr = "") {
     cookieMap: incomingMap,
     cookieFingerprint: incomingFp,
     rotatedSidts: null,
+    rotatedCookies: new Map(),
+    activeTurns: 0,
     snlm0e: null,
     sid: null,
     serverToken: null,
@@ -134,6 +148,8 @@ export function getOrCreateAccountState(connectionId, cookieStr = "") {
     accountModels: {},
     modelsFetchedAt: 0,
     modeOverrides: new Map(),
+    consecutiveDeltaTimeouts: 0,
+    deltaCooldownUntil: 0,
     // Initialize lastRotatedAt to now so we don't immediately rotate before the first turn
     // (rotating right away invalidates the freshly fetched XSRF/server token).
     lastRotatedAt: Date.now(),
@@ -141,6 +157,28 @@ export function getOrCreateAccountState(connectionId, cookieStr = "") {
   };
   accountStates.set(key, state);
   return state;
+}
+
+export function beginAccountTurn(state) {
+  if (!state || typeof state !== "object") return () => {};
+  state.activeTurns = (state.activeTurns || 0) + 1;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    state.activeTurns = Math.max(0, (state.activeTurns || 1) - 1);
+  };
+}
+
+export function isAccountTurnActive(connectionId) {
+  const cleanConnId = typeof connectionId === "string" ? connectionId.trim() : "";
+  if (!cleanConnId) return false;
+  for (const state of accountStates.values()) {
+    if (state?.connectionId === cleanConnId && (state?.activeTurns || 0) > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function invalidateAccountMetadata(connectionId, cookieStr = "") {
@@ -153,6 +191,39 @@ export function invalidateAccountMetadata(connectionId, cookieStr = "") {
   state.apiKey = null;
   state.metadataFetchedAt = 0;
   state.modelsFetchedAt = 0;
+}
+
+export const DELTA_COOLDOWN_MS = 10 * 60 * 1000;
+export const DELTA_TIMEOUT_THRESHOLD = 2;
+
+export function isDeltaCooldownActive(state, now = Date.now()) {
+  if (!state || typeof state !== "object") return false;
+  return Number(state.deltaCooldownUntil || 0) > now;
+}
+
+export function recordDeltaTimeout(
+  state,
+  now = Date.now(),
+  { threshold = DELTA_TIMEOUT_THRESHOLD, cooldownMs = DELTA_COOLDOWN_MS } = {}
+) {
+  if (!state || typeof state !== "object") {
+    return { consecutiveDeltaTimeouts: 0, deltaCooldownUntil: 0, cooldownActivated: false };
+  }
+  state.consecutiveDeltaTimeouts = (Number(state.consecutiveDeltaTimeouts) || 0) + 1;
+  if (state.consecutiveDeltaTimeouts >= threshold) {
+    state.deltaCooldownUntil = now + cooldownMs;
+  }
+  return {
+    consecutiveDeltaTimeouts: state.consecutiveDeltaTimeouts,
+    deltaCooldownUntil: Number(state.deltaCooldownUntil || 0),
+    cooldownActivated: Number(state.deltaCooldownUntil || 0) > now,
+  };
+}
+
+export function recordDeltaSuccess(state) {
+  if (!state || typeof state !== "object") return;
+  state.consecutiveDeltaTimeouts = 0;
+  state.deltaCooldownUntil = 0;
 }
 
 export function resetAccountStatesForTests() {
@@ -501,27 +572,41 @@ export function extractRotatedSessionCookies(headers) {
 export async function applyResponseSetCookies(
   state,
   headers,
-  { onCookieRotated = state?.onCookieRotated || null } = {}
+  { onCookieRotated = state?.onCookieRotated || null, invalidateMetadata = false } = {}
 ) {
   if (!state?.cookieMap || !headers) return null;
   const updates = extractRotatedSessionCookies(headers);
   const entries = Object.entries(updates);
   if (entries.length === 0) return null;
 
+  if (!(state.rotatedCookies instanceof Map)) {
+    state.rotatedCookies = new Map();
+  }
+
   let changed = false;
+  let psidtsChanged = false;
   for (const [name, value] of entries) {
-    if (state.cookieMap.get(name) !== value) {
+    const prev = state.cookieMap.get(name);
+    if (prev !== value) {
       state.cookieMap.set(name, value);
       changed = true;
+      if (name === "__Secure-1PSIDTS" || name === "__Secure-3PSIDTS") {
+        psidtsChanged = true;
+      }
     }
+    state.rotatedCookies.set(name, value);
   }
   if (!changed) return null;
 
   if (updates["__Secure-1PSIDTS"]) {
     state.rotatedSidts = updates["__Secure-1PSIDTS"];
   }
-  state.metadataFetchedAt = 0;
-  state.modelsFetchedAt = 0;
+  // Routine SIDCC / *PSIDCC rotations must NOT wipe /app metadata, otAQ7b models,
+  // or learned modeOverrides on every turn; only *PSIDTS change invalidates tokens.
+  if (psidtsChanged || invalidateMetadata) {
+    state.metadataFetchedAt = 0;
+    state.modelsFetchedAt = 0;
+  }
 
   if (typeof onCookieRotated === "function") {
     const updatedHeader = serializeCookieMap(state.cookieMap);
@@ -623,8 +708,17 @@ export async function ensureAccountReady({
   const now = Date.now();
 
   if (now - state.lastRotatedAt >= COOKIE_ROTATE_INTERVAL_MS && !state.rotateInFlight) {
-    // Non-blocking background rotation after interval
-    rotateAccountCookies(state, { proxyOptions, onCookieRotated }).catch(() => {});
+    if ((state.activeTurns || 0) === 0) {
+      // Wait briefly (bounded at 5s, fail-open) when idle so /app metadata matches rotated cookies
+      // without blocking indefinitely or invalidating cookies mid-stream during concurrent turns.
+      await Promise.race([
+        rotateAccountCookies(state, { proxyOptions, onCookieRotated, signal }).catch(() => null),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 5000);
+          t.unref?.();
+        }),
+      ]);
+    }
   }
 
   const applyRefreshedProfileCookies = async () => {

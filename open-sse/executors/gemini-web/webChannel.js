@@ -35,6 +35,7 @@ import {
   createGeminiErrorFromCode,
   DEFAULT_UPLOAD_PUSH_ID,
   extractGeminiErrorCode,
+  extractGeminiSafetyBlockNotice,
   getModelHeaders,
   isSoftError,
   makeSapisidHash,
@@ -53,12 +54,220 @@ import {
 export const MAX_CONCURRENT_UPLOADS = 4;
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MB
 export const REMOTE_FETCH_TIMEOUT_MS = 30000;
-export const DEFAULT_QUIET_AFTER_CONTENT_MS = 30000;
+export const DEFAULT_QUIET_AFTER_CONTENT_MS = 45000;
 export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45000;
+export const DEFAULT_THOUGHT_IDLE_TIMEOUT_MS = 60000;
 export const DEFAULT_STREAM_TIMEOUT_MS = 600000;
 export const DEFAULT_TURN_SETTLE_MS = 1500;
 export const DEFAULT_HANDSHAKE_DELAY_MS = 150;
 export const DEFAULT_POLL_CONNECT_TIMEOUT_MS = 15000;
+export const DEFAULT_MAX_POLL_RECONNECTS = 5;
+export const DEFAULT_RPC_STEP_TIMEOUT_MS = 30000;
+
+function createStepTimeoutSignal(parentSignal, timeoutMs) {
+  const effectiveTimeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_RPC_STEP_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason);
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true;
+      const err = new Error(
+        `Gemini RPC step timed out after ${Math.round(effectiveTimeout / 1000)} seconds`
+      );
+      err.status = 504;
+      controller.abort(err);
+    }
+  }, effectiveTimeout);
+
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut && !parentSignal?.aborted,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+const STALE_SOCKET_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function isTransientSocketError(err) {
+  if (!err || typeof err !== "object") return false;
+  const code = err.code || err.cause?.code;
+  if (code && STALE_SOCKET_ERROR_CODES.has(String(code))) return true;
+  const msg = `${err.message || ""} ${err.cause?.message || ""}`;
+  return /socket hang up|ECONNRESET|EPIPE|UND_ERR_SOCKET|other side closed/i.test(msg);
+}
+
+/**
+ * Extract complete WebChannel frames from a streamed text buffer.
+ * Supports length-prefixed JSON chunks, multi-frame arrays (`[[3,["..."]],[4,["..."]]]`),
+ * partial chunks across TCP packets, `noop`/`stop` control frames, and inline error arrays
+ * such as `["er", null, ..., 1050]`.
+ *
+ * @param {string} buffer
+ * @returns {{ frames: Array<{ id: string, raw: string }>, remaining: string }}
+ */
+export function extractWebChannelFrames(buffer) {
+  const input = typeof buffer === "string" ? buffer : String(buffer || "");
+  if (!input) return { frames: [], remaining: "" };
+
+  const frames = [];
+  let cursor = 0;
+  const len = input.length;
+
+  while (cursor < len) {
+    const openIdx = input.indexOf("[", cursor);
+    if (openIdx === -1) {
+      const tail = input.slice(cursor);
+      return {
+        frames,
+        remaining: tail.trim() ? tail : "",
+      };
+    }
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closeIdx = -1;
+
+    for (let i = openIdx; i < len; i += 1) {
+      const ch = input[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "[") {
+        depth += 1;
+      } else if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (closeIdx === -1) {
+      return { frames, remaining: input.slice(openIdx) };
+    }
+
+    const slice = input.slice(openIdx, closeIdx + 1);
+    cursor = closeIdx + 1;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(slice);
+    } catch {
+      cursor = openIdx + 1;
+      continue;
+    }
+
+    if (!Array.isArray(parsed)) continue;
+
+    for (const entry of parsed) {
+      if (!Array.isArray(entry)) continue;
+      const hasNumericId =
+        entry.length >= 2 &&
+        (typeof entry[0] === "number" || /^\d+$/.test(String(entry[0] ?? "")));
+
+      if (hasNumericId) {
+        const frameId = String(entry[0]);
+        const inner = entry[1];
+        if (typeof inner === "string") {
+          frames.push({ id: frameId, raw: inner });
+        } else if (Array.isArray(inner)) {
+          if (inner.length === 1 && typeof inner[0] === "string") {
+            frames.push({ id: frameId, raw: inner[0] });
+          } else if (
+            inner[0] === "noop" ||
+            inner[0] === "stop" ||
+            inner[0] === "close"
+          ) {
+            frames.push({ id: frameId, raw: String(inner[0]) });
+          } else {
+            frames.push({ id: frameId, raw: JSON.stringify(inner) });
+          }
+        } else if (inner !== null && inner !== undefined) {
+          frames.push({ id: frameId, raw: JSON.stringify(inner) });
+        }
+      } else {
+        frames.push({ id: "0", raw: JSON.stringify(entry) });
+      }
+    }
+  }
+
+  return { frames, remaining: "" };
+}
+
+/**
+ * Compute an append-only delta between progressive Gemini snapshots without
+ * re-emitting already-streamed content when Gemini normalizes/tweaks the
+ * beginning of a snapshot mid-generation.
+ *
+ * @param {string} previous
+ * @param {string} current
+ * @returns {string}
+ */
+export function computeGeminiStreamDelta(previous, current) {
+  const prev = typeof previous === "string" ? previous : "";
+  const curr = typeof current === "string" ? current : "";
+  if (!curr) return "";
+  if (!prev) return curr;
+  if (curr === prev || prev.startsWith(curr)) return "";
+  if (curr.startsWith(prev)) return curr.slice(prev.length);
+
+  const anchorLengths = [48, 32, 24, 16, 10];
+  for (const anchorLen of anchorLengths) {
+    if (prev.length < anchorLen) continue;
+    const anchor = prev.slice(-anchorLen);
+    const idx = curr.lastIndexOf(anchor);
+    if (idx !== -1) {
+      return curr.slice(idx + anchorLen);
+    }
+  }
+
+  const minLen = Math.min(prev.length, curr.length);
+  let lcp = 0;
+  while (lcp < minLen && prev.charCodeAt(lcp) === curr.charCodeAt(lcp)) {
+    lcp += 1;
+  }
+  if (lcp >= Math.floor(minLen * 0.5) && lcp > 0) {
+    return curr.slice(lcp);
+  }
+
+  if (curr.length <= prev.length) {
+    return "";
+  }
+
+  return curr.slice(prev.length);
+}
 
 export class ModelModeRefusedError extends Error {
   constructor(message, mode = undefined) {
@@ -813,21 +1022,56 @@ export async function uploadGeminiAttachments(
 // Backward-compatible alias
 export const uploadGeminiImages = uploadGeminiAttachments;
 
-async function iterateStreamChunks(body, onTextChunk) {
+async function iterateStreamChunks(body, onTextChunk, signal = undefined) {
   if (!body) return;
   const decoder = new TextDecoder("utf-8");
   if (typeof body.getReader === "function") {
     const reader = body.getReader();
+    const cancelReader = () => {
+      try {
+        Promise.resolve(reader.cancel()).catch(() => {});
+      } catch {
+        /* ignore cancel errors */
+      }
+    };
+    const onAbort = () => cancelReader();
+    if (signal) {
+      if (signal.aborted) {
+        cancelReader();
+        try {
+          reader.releaseLock();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    let errored = false;
     try {
       while (true) {
+        if (signal?.aborted) {
+          errored = true;
+          break;
+        }
         const { done, value } = await reader.read();
         if (done) break;
         const text = typeof value === "string" ? value : decoder.decode(value, { stream: true });
         if (text) onTextChunk(text);
       }
-      const tail = decoder.decode();
-      if (tail) onTextChunk(tail);
+      if (!errored && !signal?.aborted) {
+        const tail = decoder.decode();
+        if (tail) onTextChunk(tail);
+      }
+    } catch (err) {
+      errored = true;
+      cancelReader();
+      throw err;
     } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (errored || signal?.aborted) {
+        cancelReader();
+      }
       try {
         reader.releaseLock();
       } catch {
@@ -838,12 +1082,23 @@ async function iterateStreamChunks(body, onTextChunk) {
   }
 
   if (Symbol.asyncIterator in Object(body)) {
-    for await (const chunk of body) {
-      const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-      if (text) onTextChunk(text);
+    try {
+      for await (const chunk of body) {
+        if (signal?.aborted) {
+          await body.return?.().catch(() => {});
+          break;
+        }
+        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+        if (text) onTextChunk(text);
+      }
+      if (!signal?.aborted) {
+        const tail = decoder.decode();
+        if (tail) onTextChunk(tail);
+      }
+    } catch (err) {
+      await body.return?.().catch(() => {});
+      throw err;
     }
-    const tail = decoder.decode();
-    if (tail) onTextChunk(tail);
   }
 }
 
@@ -871,11 +1126,14 @@ export async function* runProcessSessionTurn({
   proxyOptions = null,
   signal = undefined,
   firstResponseTimeoutMs = DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
+  thoughtIdleTimeoutMs = DEFAULT_THOUGHT_IDLE_TIMEOUT_MS,
   streamTimeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
   quietAfterContentMs = DEFAULT_QUIET_AFTER_CONTENT_MS,
   turnSettleMs = DEFAULT_TURN_SETTLE_MS,
   handshakeDelayMs = DEFAULT_HANDSHAKE_DELAY_MS,
   pollConnectTimeoutMs = DEFAULT_POLL_CONNECT_TIMEOUT_MS,
+  maxPollReconnects = DEFAULT_MAX_POLL_RECONNECTS,
+  rpcStepTimeoutMs = DEFAULT_RPC_STEP_TIMEOUT_MS,
 } = {}) {
   const cookieHeader = serializeCookieMap(state.cookieMap);
   const requestUuid = crypto.randomUUID().toUpperCase();
@@ -956,16 +1214,57 @@ export async function* runProcessSessionTurn({
   });
   const createUrl = `${PROCESS_SESSION_URL}?${createParams.toString()}`;
 
-  const createRes = await geminiWebFetch(
-    createUrl,
-    {
-      method: "POST",
-      headers: apiHeaders,
-      body: "count=0",
-      signal,
-    },
-    proxyOptions
-  );
+  let createRes = null;
+  for (let createAttempt = 0; createAttempt <= 1; createAttempt += 1) {
+    const attemptParams =
+      createAttempt === 0
+        ? createParams
+        : new URLSearchParams({
+            VER: "8",
+            RID: randomRid(),
+            CVER: "22",
+            "X-HTTP-Session-Id": "gsessionid",
+            zx: `${randomRid()}q`,
+            t: "1",
+            $httpHeaders: httpHeaders,
+          });
+    const attemptUrl =
+      createAttempt === 0
+        ? createUrl
+        : `${PROCESS_SESSION_URL}?${attemptParams.toString()}`;
+    const step = createStepTimeoutSignal(signal, rpcStepTimeoutMs);
+    try {
+      createRes = await geminiWebFetch(
+        attemptUrl,
+        {
+          method: "POST",
+          headers: apiHeaders,
+          body: "count=0",
+          signal: step.signal,
+        },
+        proxyOptions
+      );
+      break;
+    } catch (err) {
+      if (step.wasTimedOut()) {
+        const timeoutErr = new Error(
+          `Gemini processSession create timed out after ${Math.round(rpcStepTimeoutMs / 1000)} seconds`
+        );
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      if (
+        createAttempt === 0 &&
+        !signal?.aborted &&
+        isTransientSocketError(err)
+      ) {
+        continue;
+      }
+      throw err;
+    } finally {
+      step.cleanup();
+    }
+  }
 
   if (createRes.status === 401 || createRes.status === 403) {
     throw new ChannelAuthError(`Gemini rejected the channel credentials (HTTP ${createRes.status})`);
@@ -1000,99 +1299,163 @@ export async function* runProcessSessionTurn({
   }
 
   let pollResponse = null;
+  let lastAckedAid = 0;
+  let sawCompletePayload = false;
+  let sawServerStop = false;
   let resolvePollConnected;
   const pollConnectedPromise = new Promise((resolve) => {
     resolvePollConnected = resolve;
   });
+  let connectedSignaled = false;
+  const signalPollConnected = () => {
+    if (!connectedSignaled) {
+      connectedSignaled = true;
+      resolvePollConnected();
+    }
+  };
 
   const pollTask = (async () => {
-    const pollParams = new URLSearchParams({
-      gsessionid: gsession,
-      VER: "8",
-      RID: "rpc",
-      SID: channel,
-      AID: "0",
-      CI: "0",
-      TYPE: "xmlhttp",
-      zx: `${randomRid()}p`,
-      t: "1",
-    });
-    const pollUrl = `${PROCESS_SESSION_URL}?${pollParams.toString()}`;
-    let buffer = "";
-    try {
-      // CRITICAL: isolated: true ensures the long-poll GET runs on its own
-      // dedicated connection and never shares a socket/pool with POST AID=0/AID=2.
-      pollResponse = await geminiWebFetch(
-        pollUrl,
-        {
-          method: "GET",
-          headers: apiHeaders,
-          signal: pollAbortController.signal,
-          isolated: true,
-        },
-        proxyOptions
-      );
-      resolvePollConnected();
-      await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
-
-      if (pollResponse.status === 401 || pollResponse.status === 403) {
-        frames.push(new ChannelAuthError(`Gemini poll rejected credentials (HTTP ${pollResponse.status})`));
-        return;
+    const maxAttempts = Math.max(
+      0,
+      Number.isFinite(maxPollReconnects) ? maxPollReconnects : DEFAULT_MAX_POLL_RECONNECTS
+    );
+    for (let pollAttempt = 0; pollAttempt <= maxAttempts; pollAttempt += 1) {
+      if (pollAbortController.signal.aborted || sawCompletePayload || sawServerStop) {
+        break;
       }
-      if (!pollResponse.ok) {
-        const errText = await pollResponse.text().catch(() => "");
-        const code = extractGeminiErrorCode(errText);
-        if (code !== null) {
-          frames.push(createGeminiErrorFromCode(code, model));
+      const pollParams = new URLSearchParams({
+        gsessionid: gsession,
+        VER: "8",
+        RID: "rpc",
+        SID: channel,
+        AID: String(Math.max(0, lastAckedAid)),
+        CI: "0",
+        TYPE: "xmlhttp",
+        zx: `${randomRid()}p`,
+        t: "1",
+      });
+      const pollUrl = `${PROCESS_SESSION_URL}?${pollParams.toString()}`;
+      let buffer = "";
+      let shouldReconnect = false;
+
+      try {
+        // CRITICAL: isolated: true ensures the long-poll GET runs on its own
+        // dedicated connection and never shares a socket/pool with POST AID=0/AID=2.
+        pollResponse = await geminiWebFetch(
+          pollUrl,
+          {
+            method: "GET",
+            headers: apiHeaders,
+            signal: pollAbortController.signal,
+            isolated: true,
+          },
+          proxyOptions
+        );
+        signalPollConnected();
+        if (pollResponse?.headers) {
+          await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
+        }
+
+        if (pollResponse.status === 401 || pollResponse.status === 403) {
+          frames.push(new ChannelAuthError(`Gemini poll rejected credentials (HTTP ${pollResponse.status})`));
           return;
         }
-        const err = new Error(`Gemini long-poll returned HTTP ${pollResponse.status}`);
-        err.status = pollResponse.status;
-        frames.push(err);
+        if (!pollResponse.ok) {
+          if (pollAttempt > 0 && pollResponse.status === 400 && lastAckedAid > 0) {
+            frames.push({ id: "eof", raw: "close" });
+            return;
+          }
+          const errText = await pollResponse.text().catch(() => "");
+          const code = extractGeminiErrorCode(errText);
+          if (code !== null) {
+            frames.push(createGeminiErrorFromCode(code, model));
+            return;
+          }
+          const err = new Error(`Gemini long-poll returned HTTP ${pollResponse.status}`);
+          err.status = pollResponse.status;
+          frames.push(err);
+          return;
+        }
+
+        const drainBuffer = () => {
+          const { frames: parsedFrames, remaining } = extractWebChannelFrames(buffer);
+          buffer = remaining;
+          for (const frameItem of parsedFrames) {
+            const numericId = Number.parseInt(frameItem.id, 10);
+            if (Number.isFinite(numericId) && numericId > lastAckedAid) {
+              lastAckedAid = numericId;
+            }
+            const rawStr = frameItem.raw || "";
+            if (rawStr === "stop" || rawStr === "close") {
+              sawServerStop = true;
+            } else if (
+              rawStr &&
+              rawStr !== "noop" &&
+              !rawStr.startsWith("{") &&
+              !rawStr.startsWith("[")
+            ) {
+              try {
+                const decoded = Buffer.from(rawStr, "base64");
+                if (pbIntAt(decoded, FRAME_COMPLETE_PATH) === 1) {
+                  sawCompletePayload = true;
+                }
+              } catch {
+                /* ignore non-base64 frame for completion sniff */
+              }
+            }
+            frames.push(frameItem);
+          }
+        };
+
+        if (pollResponse.body) {
+          await iterateStreamChunks(
+            pollResponse.body,
+            (chunk) => {
+              buffer += chunk;
+              drainBuffer();
+            },
+            pollAbortController.signal
+          );
+        } else if (typeof pollResponse.text === "function") {
+          buffer += await pollResponse.text();
+          drainBuffer();
+        }
+
+        const trailingCode = buffer ? extractGeminiErrorCode(buffer) : null;
+        if (trailingCode !== null) {
+          frames.push(createGeminiErrorFromCode(trailingCode, model));
+          return;
+        }
+
+        if (
+          !pollAbortController.signal.aborted &&
+          !sawCompletePayload &&
+          !sawServerStop &&
+          pollAttempt < maxAttempts
+        ) {
+          shouldReconnect = true;
+        } else {
+          frames.push({ id: "eof", raw: "close" });
+        }
+      } catch (error) {
+        signalPollConnected();
+        if (pollResponse?.headers) {
+          await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
+        }
+        if (!pollAbortController.signal.aborted) {
+          frames.push(error instanceof Error ? error : new Error(String(error)));
+        }
+        return;
+      } finally {
+        await closeIsolatedResponse(pollResponse);
+        pollResponse = null;
+      }
+
+      if (!shouldReconnect) {
         return;
       }
-
-      const drainBuffer = () => {
-        while (true) {
-          const match = /\[\[(\d+),\["((?:\\.|[^"\\])*)"\]\]\]/.exec(buffer);
-          if (!match) break;
-          buffer = buffer.slice(match.index + match[0].length);
-          let rawPayload = match[2];
-          if (rawPayload.includes("\\")) {
-            try {
-              rawPayload = JSON.parse(`"${rawPayload}"`);
-            } catch {
-              /* keep raw payload if JSON unescape fails */
-            }
-          }
-          frames.push({ id: match[1], raw: rawPayload });
-        }
-        const bardCode = extractGeminiErrorCode(buffer);
-        if (bardCode !== null) {
-          buffer = "";
-          frames.push(createGeminiErrorFromCode(bardCode, model));
-        }
-      };
-
-      if (pollResponse.body) {
-        await iterateStreamChunks(pollResponse.body, (chunk) => {
-          buffer += chunk;
-          drainBuffer();
-        });
-      } else if (typeof pollResponse.text === "function") {
-        buffer += await pollResponse.text();
-        drainBuffer();
-      }
-      frames.push({ id: "eof", raw: "close" });
-    } catch (error) {
-      resolvePollConnected();
-      await applyResponseSetCookies(state, pollResponse.headers).catch(() => {});
-      if (!pollAbortController.signal.aborted) {
-        frames.push(error instanceof Error ? error : new Error(String(error)));
-      }
-    } finally {
-      await closeIsolatedResponse(pollResponse);
     }
+    frames.push({ id: "eof", raw: "close" });
   })();
 
   async function send(aid, offset, payloadBuffer) {
@@ -1112,16 +1475,31 @@ export async function* runProcessSessionTurn({
       req0___data__: Buffer.from(payloadBuffer).toString("base64"),
     }).toString();
 
-    const res = await geminiWebFetch(
-      sendUrl,
-      {
-        method: "POST",
-        headers: apiHeaders,
-        body: bodyData,
-        signal,
-      },
-      proxyOptions
-    );
+    const step = createStepTimeoutSignal(signal, rpcStepTimeoutMs);
+    let res;
+    try {
+      res = await geminiWebFetch(
+        sendUrl,
+        {
+          method: "POST",
+          headers: apiHeaders,
+          body: bodyData,
+          signal: step.signal,
+        },
+        proxyOptions
+      );
+    } catch (err) {
+      if (step.wasTimedOut()) {
+        const timeoutErr = new Error(
+          `Gemini send AID=${aid} timed out after ${Math.round(rpcStepTimeoutMs / 1000)} seconds`
+        );
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      step.cleanup();
+    }
     if (res.status === 401 || res.status === 403) {
       throw new ChannelAuthError(`Gemini send AID=${aid} rejected credentials (HTTP ${res.status})`);
     }
@@ -1188,6 +1566,7 @@ export async function* runProcessSessionTurn({
     const ids = {};
     let lastSnapshot = "";
     let lastThoughtSnapshot = "";
+    let lastProgressAt = Date.now();
     const deadline =
       streamTimeoutMs !== null && streamTimeoutMs !== undefined && Number.isFinite(streamTimeoutMs)
         ? Date.now() + streamTimeoutMs
@@ -1201,23 +1580,36 @@ export async function* runProcessSessionTurn({
         : null;
 
     while (true) {
-      // Fail over quickly (`firstResponseTimeoutMs`, default 45s) if Google stalls before emitting
-      // any thought or answer text. Keep full `deadline` (`streamTimeoutMs`) once thinking flows,
-      // and switch to `quietAfterContentMs` after answer text starts.
+      // Fail over quickly (`firstResponseTimeoutMs`) if Google stalls before emitting
+      // any thought or answer text. Bound pauses between thought chunks by
+      // `thoughtIdleTimeoutMs` so dead thinking turns do not hang 10 minutes, and
+      // switch to `quietAfterContentMs` after answer text starts.
       let timeoutMs = null;
+      const remainingStreamMs = deadline !== null ? Math.max(1, deadline - Date.now()) : null;
       if (lastSnapshot) {
-        timeoutMs = quietAfterContentMs;
+        timeoutMs =
+          remainingStreamMs !== null
+            ? Math.min(quietAfterContentMs, remainingStreamMs)
+            : quietAfterContentMs;
+      } else if (!lastThoughtSnapshot && firstResponseDeadline !== null) {
+        const remainingFirstMs = Math.max(1, firstResponseDeadline - Date.now());
+        timeoutMs =
+          remainingStreamMs !== null
+            ? Math.min(remainingStreamMs, remainingFirstMs)
+            : remainingFirstMs;
+      } else if (
+        thoughtIdleTimeoutMs !== null &&
+        thoughtIdleTimeoutMs !== undefined &&
+        Number.isFinite(thoughtIdleTimeoutMs) &&
+        thoughtIdleTimeoutMs > 0
+      ) {
+        const remainingThoughtIdleMs = Math.max(1, lastProgressAt + thoughtIdleTimeoutMs - Date.now());
+        timeoutMs =
+          remainingStreamMs !== null
+            ? Math.min(remainingStreamMs, remainingThoughtIdleMs)
+            : remainingThoughtIdleMs;
       } else {
-        const remainingStreamMs = deadline !== null ? Math.max(1, deadline - Date.now()) : null;
-        if (!lastThoughtSnapshot && firstResponseDeadline !== null) {
-          const remainingFirstMs = Math.max(1, firstResponseDeadline - Date.now());
-          timeoutMs =
-            remainingStreamMs !== null
-              ? Math.min(remainingStreamMs, remainingFirstMs)
-              : remainingFirstMs;
-        } else {
-          timeoutMs = remainingStreamMs;
-        }
+        timeoutMs = remainingStreamMs;
       }
 
       let frame;
@@ -1231,7 +1623,7 @@ export async function* runProcessSessionTurn({
           const waitedSec =
             !lastThoughtSnapshot && firstResponseDeadline !== null
               ? Math.round((firstResponseTimeoutMs || 0) / 1000)
-              : Math.round((streamTimeoutMs || 0) / 1000);
+              : Math.max(1, Math.round((Date.now() - lastProgressAt) / 1000));
           const timeoutErr = new Error(
             `Gemini stream was idle for ${waitedSec} seconds`
           );
@@ -1249,7 +1641,8 @@ export async function* runProcessSessionTurn({
       if (raw === "noop" || raw === "") {
         continue;
       }
-      if (raw === "close") {
+      if (raw === "close" || raw === "stop") {
+        sawServerStop = true;
         break;
       }
 
@@ -1282,6 +1675,7 @@ export async function* runProcessSessionTurn({
       const thoughtSnapshot = pbWalkText(payload, FRAME_THOUGHT_PATH);
       if (thoughtSnapshot && thoughtSnapshot !== lastThoughtSnapshot) {
         lastThoughtSnapshot = thoughtSnapshot;
+        lastProgressAt = Date.now();
         yield {
           type: "thought",
           snapshot: thoughtSnapshot,
@@ -1293,6 +1687,7 @@ export async function* runProcessSessionTurn({
       const snapshot = pbWalkText(payload, FRAME_TEXT_PATH);
       if (snapshot && snapshot !== lastSnapshot) {
         lastSnapshot = snapshot;
+        lastProgressAt = Date.now();
         yield {
           type: "snapshot",
           snapshot,
@@ -1302,6 +1697,7 @@ export async function* runProcessSessionTurn({
       }
 
       if (pbIntAt(payload, FRAME_COMPLETE_PATH) === 1) {
+        sawCompletePayload = true;
         if (turnSettleMs > 0) {
           await sleep(turnSettleMs, signal).catch(() => {});
         }
@@ -1315,7 +1711,19 @@ export async function* runProcessSessionTurn({
   } finally {
     if (signal) signal.removeEventListener("abort", onParentAbort);
     pollAbortController.abort();
-    await pollTask.catch(() => {});
+    await closeIsolatedResponse(pollResponse).catch(() => {});
+    pollResponse = null;
+    let pollWaitTimer = null;
+    try {
+      await Promise.race([
+        pollTask.catch(() => {}),
+        new Promise((resolve) => {
+          pollWaitTimer = setTimeout(resolve, 2000);
+        }),
+      ]);
+    } finally {
+      if (pollWaitTimer !== null) clearTimeout(pollWaitTimer);
+    }
   }
 }
 
@@ -1343,11 +1751,14 @@ export async function* runGeminiWebChatTurn({
   softRetries = 1,
   maxAuthRetries = 1,
   firstResponseTimeoutMs = DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
+  thoughtIdleTimeoutMs = DEFAULT_THOUGHT_IDLE_TIMEOUT_MS,
   streamTimeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
   quietAfterContentMs = DEFAULT_QUIET_AFTER_CONTENT_MS,
   turnSettleMs = DEFAULT_TURN_SETTLE_MS,
   handshakeDelayMs = DEFAULT_HANDSHAKE_DELAY_MS,
   pollConnectTimeoutMs = DEFAULT_POLL_CONNECT_TIMEOUT_MS,
+  maxPollReconnects = DEFAULT_MAX_POLL_RECONNECTS,
+  rpcStepTimeoutMs = DEFAULT_RPC_STEP_TIMEOUT_MS,
 } = {}) {
   let activeTemporary = Boolean(temporary);
   let usedTemporaryFallback = false;
@@ -1359,6 +1770,7 @@ export async function* runGeminiWebChatTurn({
     let heldIds = null;
     let committed = false;
     let softErrorText = null;
+    let lastSafetyNotice = "";
 
     const initialMode =
       state?.modeOverrides instanceof Map && state.modeOverrides.has(model)
@@ -1400,11 +1812,14 @@ export async function* runGeminiWebChatTurn({
             proxyOptions,
             signal,
             firstResponseTimeoutMs: effectiveFirstResponseTimeoutMs,
+            thoughtIdleTimeoutMs,
             streamTimeoutMs,
             quietAfterContentMs,
             turnSettleMs,
             handshakeDelayMs,
             pollConnectTimeoutMs,
+            maxPollReconnects,
+            rpcStepTimeoutMs,
           });
 
           for await (const event of turnStream) {
@@ -1415,9 +1830,7 @@ export async function* runGeminiWebChatTurn({
             if (event.type === "thought") {
               const cleanedThought = cleanGeminiText(event.snapshot);
               if (cleanedThought && cleanedThought !== lastReasoning) {
-                const reasoningDelta = cleanedThought.startsWith(lastReasoning)
-                  ? cleanedThought.slice(lastReasoning.length)
-                  : cleanedThought;
+                const reasoningDelta = computeGeminiStreamDelta(lastReasoning, cleanedThought);
                 lastReasoning = cleanedThought;
                 if (reasoningDelta) {
                   yield {
@@ -1437,9 +1850,7 @@ export async function* runGeminiWebChatTurn({
             const { reasoning, content } = splitGeminiThoughtAndAnswer(event.snapshot);
 
             if (reasoning && reasoning !== lastReasoning) {
-              const reasoningDelta = reasoning.startsWith(lastReasoning)
-                ? reasoning.slice(lastReasoning.length)
-                : reasoning;
+              const reasoningDelta = computeGeminiStreamDelta(lastReasoning, reasoning);
               lastReasoning = reasoning;
               if (reasoningDelta) {
                 yield {
@@ -1454,9 +1865,41 @@ export async function* runGeminiWebChatTurn({
             }
 
             if (content && content !== lastContent) {
-              const contentDelta = content.startsWith(lastContent)
-                ? content.slice(lastContent.length)
-                : content;
+              const safetyCheck = extractGeminiSafetyBlockNotice(content);
+              if (safetyCheck.matched && safetyCheck.notice !== lastSafetyNotice) {
+                lastSafetyNotice = safetyCheck.notice;
+                yield {
+                  type: "safety_blocked",
+                  notice: safetyCheck.notice,
+                  ...(event.answeredModelName
+                    ? { answeredModelName: event.answeredModelName }
+                    : {}),
+                  ...(event.cid ? { cid: event.cid } : {}),
+                };
+              }
+
+              const lastHadSafety = extractGeminiSafetyBlockNotice(lastContent).matched;
+              let contentDelta;
+              if (safetyCheck.matched && !lastHadSafety && !content.startsWith(lastContent)) {
+                // Google replaced earlier snapshot text with a safety filter notice
+                // (possibly shorter or longer than `lastContent`), so emit the clean notice.
+                const sep = lastContent
+                  ? lastContent.endsWith("\n")
+                    ? "\n"
+                    : "\n\n"
+                  : "";
+                contentDelta = `${sep}${safetyCheck.notice}`;
+              } else {
+                contentDelta = computeGeminiStreamDelta(lastContent, content);
+                if (contentDelta && lastContent && !lastContent.endsWith("\n\n")) {
+                  const deltaSafety = extractGeminiSafetyBlockNotice(contentDelta);
+                  if (deltaSafety.matched && deltaSafety.index === 0) {
+                    const sep = lastContent.endsWith("\n") ? "\n" : "\n\n";
+                    contentDelta = `${sep}${contentDelta}`;
+                  }
+                }
+              }
+
               lastContent = content;
               if (!contentDelta) continue;
 

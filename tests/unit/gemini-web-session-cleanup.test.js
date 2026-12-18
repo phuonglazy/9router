@@ -25,6 +25,7 @@ import {
   pbWalk,
 } from "../../open-sse/executors/gemini-web/protobuf.js";
 import {
+  beginAccountTurn,
   deleteGeminiConversation,
   getOrCreateAccountState,
   listGeminiConversations,
@@ -982,6 +983,56 @@ describe("Gemini Web Session Cleanup & Native Temporary Chat", () => {
       });
       expect(deletedCids.some((s) => s.includes("c_api_pending_1"))).toBe(true);
       expect(deletedCids.some((s) => s.includes("c_api_active_1"))).toBe(true);
+    });
+
+    it("defers pending delete cleanup while an account turn is active and deletes after endTurn()", async () => {
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      clearPendingDeletesForTests();
+
+      const state = getOrCreateAccountState("conn-active-turn", VALID_COOKIE);
+      state.snlm0e = "AJv_active";
+
+      enqueuePendingDelete({
+        cid: "c_defer_while_busy",
+        connectionId: "conn-active-turn",
+        reason: "ephemeral_fallback",
+      });
+
+      const deletedCids = [];
+      setGeminiWebFetchForTests(async (url, options = {}) => {
+        if (String(url).includes("rpcids=GzXR5e")) {
+          const p = new URLSearchParams(String(options.body));
+          deletedCids.push(p.get("f.req"));
+          return new Response(`[[["wrb.fr","GzXR5e","[]"]]]`, { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      });
+
+      const endTurn = beginAccountTurn(state);
+      const deferredPass = await runCleanupPass({ limit: 5, interCallDelayMs: 0 });
+      expect(deferredPass).toMatchObject({
+        skipped: false,
+        attempted: 0,
+        deleted: 0,
+        failed: 0,
+        deferred: 1,
+      });
+      expect(deletedCids).toHaveLength(0);
+      expect(peekPendingDeletes().map((x) => x.cid)).toEqual(["c_defer_while_busy"]);
+
+      endTurn();
+      const resumedPass = await runCleanupPass({ limit: 5, interCallDelayMs: 0 });
+      expect(resumedPass).toMatchObject({
+        skipped: false,
+        attempted: 1,
+        deleted: 1,
+        failed: 0,
+        deferred: 0,
+      });
+      expect(deletedCids).toHaveLength(1);
+      expect(deletedCids[0]).toContain("c_defer_while_busy");
+      expect(peekPendingDeletes()).toHaveLength(0);
     });
   });
 });

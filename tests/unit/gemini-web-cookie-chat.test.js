@@ -74,13 +74,20 @@ import {
   validateModelAccess,
 } from "../../open-sse/executors/gemini-web/protocol.js";
 import {
+  closeIsolatedResponse,
   GEMINI_MAX_HEADER_SIZE,
   resetGeminiHttpDispatchersForTests,
   setGeminiWebFetchForTests,
 } from "../../open-sse/executors/gemini-web/httpClient.js";
 import {
+  applyResponseSetCookies,
+  DELTA_COOLDOWN_MS,
+  DELTA_TIMEOUT_THRESHOLD,
   ensureAccountReady,
   getOrCreateAccountState,
+  isDeltaCooldownActive,
+  recordDeltaSuccess,
+  recordDeltaTimeout,
   resetAccountStatesForTests,
   rotateAccountCookies,
 } from "../../open-sse/executors/gemini-web/accountState.js";
@@ -93,7 +100,9 @@ import {
   saveConversationState,
 } from "../../open-sse/executors/gemini-web/sessionStore.js";
 import {
+  computeGeminiStreamDelta,
   extractAttachmentsFromMessages,
+  extractWebChannelFrames,
   isTrustedGoogleUploadUrl,
   ModelModeRefusedError,
   runGeminiWebChatTurn,
@@ -3186,6 +3195,1269 @@ describe("Gemini Web Cookie Chat, Session Continuity & Multi-Account", () => {
         total_tokens: 60,
       });
       expect(buildGeminiDeltaPrompt([{ role: "user", content: "Ping" }])).toBe("Ping");
+    });
+
+    it("parses multi-frame & chunked WebChannel payloads, handles null pollResponse error, and retries ECONNRESET on count=0", async () => {
+      // 1. Multi-frame & chunked TCP packets
+      const f1 = extractWebChannelFrames('25\n[[3,["frameA"]],[4,["frameB"]]]\n');
+      expect(f1.remaining).toBe("");
+      expect(f1.frames).toEqual([
+        { id: "3", raw: "frameA" },
+        { id: "4", raw: "frameB" },
+      ]);
+
+      const half = extractWebChannelFrames('40\n[[5,["partial');
+      expect(half.frames).toEqual([]);
+      expect(half.remaining).toBe('[[5,["partial');
+      const full = extractWebChannelFrames(`${half.remaining}Payload\\""]],[6,["noop"]],[7,["er",null,null,null,null,1050]]]`);
+      expect(full.remaining).toBe("");
+      expect(full.frames).toEqual([
+        { id: "5", raw: 'partialPayload"' },
+        { id: "6", raw: "noop" },
+        { id: "7", raw: '["er",null,null,null,null,1050]' },
+      ]);
+
+      // 2. Null pollResponse error path does not mask original fetch failure
+      resetAccountStatesForTests();
+      const errState = getOrCreateAccountState(
+        "conn-poll-err",
+        "__Secure-1PSID=psid_poll_err; SAPISID=sapi_poll_err; __Secure-1PSIDTS=sidts_poll_err"
+      );
+      errState.snlm0e = "AJv_err";
+      errState.serverToken = "CAMS_err";
+      errState.apiKey = "AIza_err";
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("RID=")) {
+          return new Response(`[[0,["c","sid_err"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_err" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          throw new Error("poll socket refused");
+        }
+        return new Response("[[0,[\"noop\"]]]", { status: 200 });
+      });
+
+      const pollErrGen = runProcessSessionTurn({
+        state: errState,
+        prompt: "hi",
+        model: "gemini-4-hydrogen",
+        handshakeDelayMs: 0,
+        pollConnectTimeoutMs: 200,
+      });
+      await expect(pollErrGen.next()).rejects.toThrow("poll socket refused");
+
+      // 3. POST count=0 retries once on ECONNRESET & long-poll reconnects with AID=3 until complete
+      resetAccountStatesForTests();
+      const okState = getOrCreateAccountState(
+        "conn-reconn",
+        "__Secure-1PSID=psid_reconn; SAPISID=sapi_reconn; __Secure-1PSIDTS=sidts_reconn"
+      );
+      okState.snlm0e = "AJv_ok";
+      okState.serverToken = "CAMS_ok";
+      okState.apiKey = "AIza_ok";
+
+      const part1Frame = buildReplyFrameBase64({
+        text: "Hello part 1",
+        cid: "c_reconn_1",
+        complete: false,
+      });
+      const part2Frame = buildReplyFrameBase64({
+        text: "Hello part 1 and part 2!",
+        cid: "c_reconn_1",
+        complete: true,
+      });
+      let createCount = 0;
+      const pollAids = [];
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          createCount += 1;
+          if (createCount === 1) {
+            const e = new Error("read ECONNRESET");
+            e.code = "ECONNRESET";
+            throw e;
+          }
+          return new Response(`[[0,["c","sid_reconn"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_reconn" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          const parsedUrl = new URL(sUrl);
+          const aid = parsedUrl.searchParams.get("AID");
+          pollAids.push(aid);
+          if (pollAids.length === 1) {
+            return new Response(`[[1,["noop"]],[3,["${part1Frame}"]]]`, { status: 200 });
+          }
+          return new Response(`[[4,["${part2Frame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const collectedSnapshots = [];
+      for await (const ev of runProcessSessionTurn({
+        state: okState,
+        prompt: "Long response",
+        model: "gemini-4-hydrogen",
+        handshakeDelayMs: 0,
+        turnSettleMs: 0,
+        pollConnectTimeoutMs: 500,
+        maxPollReconnects: 3,
+      })) {
+        if (ev.type === "snapshot") collectedSnapshots.push(ev.snapshot);
+      }
+
+      expect(createCount).toBe(2);
+      expect(pollAids).toEqual(["0", "3"]);
+      expect(collectedSnapshots).toEqual(["Hello part 1", "Hello part 1 and part 2!"]);
+    });
+
+    it("preserves metadata on SIDCC rotation, keeps rotatedCookies in getOrCreateAccountState, and computes non-repeating deltas", async () => {
+      resetAccountStatesForTests();
+      const st = getOrCreateAccountState(
+        "conn-rot-meta",
+        "__Secure-1PSID=psid_rot; SAPISID=sapi_rot; __Secure-1PSIDTS=sidts_init"
+      );
+      st.metadataFetchedAt = 123456;
+      st.modelsFetchedAt = 123456;
+
+      // Routine SIDCC rotation does NOT wipe metadataFetchedAt/modelsFetchedAt
+      const sidccHeaders = new Headers();
+      sidccHeaders.append("set-cookie", "SIDCC=new_sidcc_val; Path=/; Secure");
+      await applyResponseSetCookies(st, sidccHeaders);
+      expect(st.cookieMap.get("SIDCC")).toBe("new_sidcc_val");
+      expect(st.metadataFetchedAt).toBe(123456);
+      expect(st.modelsFetchedAt).toBe(123456);
+
+      // Calling getOrCreateAccountState with old cookie string preserves rotated SIDCC
+      const merged = getOrCreateAccountState(
+        "conn-rot-meta",
+        "__Secure-1PSID=psid_rot; SAPISID=sapi_rot; __Secure-1PSIDTS=sidts_init"
+      );
+      expect(merged.cookieMap.get("SIDCC")).toBe("new_sidcc_val");
+
+      // Changing __Secure-1PSIDTS invalidates metadata cache
+      const psidtsHeaders = new Headers();
+      psidtsHeaders.append("set-cookie", "__Secure-1PSIDTS=sidts_rotated_2; Path=/; Secure");
+      await applyResponseSetCookies(merged, psidtsHeaders);
+      expect(merged.cookieMap.get("__Secure-1PSIDTS")).toBe("sidts_rotated_2");
+      expect(merged.metadataFetchedAt).toBe(0);
+      expect(merged.modelsFetchedAt).toBe(0);
+
+      // computeGeminiStreamDelta handles append, start normalization, and shortening without full replay
+      expect(computeGeminiStreamDelta("", "Hello")).toBe("Hello");
+      expect(computeGeminiStreamDelta("Hello ", "Hello world")).toBe("world");
+      expect(
+        computeGeminiStreamDelta(
+          "1. Here is your detailed explanation",
+          "Here is your detailed explanation and next step"
+        )
+      ).toBe(" and next step");
+      expect(computeGeminiStreamDelta("Hello world!", "Hello world")).toBe("");
+      const noReplay = computeGeminiStreamDelta("Completely old intro", "New shorter");
+      expect(noReplay).toBe("");
+      const newGrow = computeGeminiStreamDelta("Alpha beta", "Completely new gamma");
+      expect(newGrow).not.toContain("Completely");
+    });
+
+    it("streams early 200 keepalive for hasTools+stream, safely handles plain-text cancel(), and falls back to full on 1167/1016/504", async () => {
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      const executor = new GeminiWebExecutor();
+
+      // 1. hasTools + stream returns HTTP 200 immediately with keepalive while response finishes asynchronously
+      let pollGateResolve;
+      const pollGate = new Promise((r) => {
+        pollGateResolve = r;
+      });
+      const firstThoughtFrame = buildReplyFrameBase64({
+        text: null,
+        thought: "Analyzing tool call...",
+        cid: "c_tool_stream",
+        complete: false,
+      });
+      const finalToolFrame = buildReplyFrameBase64({
+        text: '<tool>{"name":"ping_tool","arguments":{"ok":true}}</tool>',
+        cid: "c_tool_stream",
+        complete: true,
+      });
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_tool" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_tool_s"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_tool_s" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          const stream = new ReadableStream({
+            async start(ctrl) {
+              const enc = new TextEncoder();
+              ctrl.enqueue(enc.encode(`[[1,["${firstThoughtFrame}"]]]`));
+              await pollGate;
+              ctrl.enqueue(enc.encode(`[[2,["${finalToolFrame}"]]]`));
+              ctrl.close();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const toolStreamPromise = executor.execute({
+        model: "gemini-4-hydrogen",
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: true,
+          _keepaliveIntervalMs: 25,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 500,
+          tools: [{ type: "function", function: { name: "ping_tool", parameters: {} } }],
+          messages: [{ role: "user", content: "Run ping tool" }],
+        },
+        stream: true,
+        credentials: {
+          connectionId: "conn-tool-ka",
+          apiKey: "__Secure-1PSID=psid_tk; SAPISID=sapi_tk; __Secure-1PSIDTS=sidts_tk",
+        },
+      });
+
+      const toolExecRes = await toolStreamPromise;
+      expect(toolExecRes.response.status).toBe(200);
+      expect(toolExecRes.response.headers.get("content-type")).toContain("text/event-stream");
+
+      const reader = toolExecRes.response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseOutput = "";
+      // Read keepalive before releasing pollGate
+      const firstRead = await reader.read();
+      sseOutput += decoder.decode(firstRead.value, { stream: true });
+      await new Promise((r) => setTimeout(r, 40));
+      pollGateResolve();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseOutput += decoder.decode(value, { stream: true });
+      }
+      expect(sseOutput).toContain(": gemini-keepalive");
+      expect(sseOutput).toContain('"ping_tool"');
+      expect(sseOutput).toContain("data: [DONE]");
+
+      // 2. Plain-text cancel() while keepalive is running does not throw Controller closed
+      let hangPollRelease;
+      const hangPollGate = new Promise((r) => {
+        hangPollRelease = r;
+      });
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_cancel" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_cancel"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_cancel" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          const stream = new ReadableStream({
+            async start(ctrl) {
+              const enc = new TextEncoder();
+              ctrl.enqueue(enc.encode(`[[1,["${buildReplyFrameBase64({ text: "Start ", cid: "c_cancel", complete: false })}"]]]`));
+              await hangPollGate;
+              ctrl.close();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const cancelExecRes = await executor.execute({
+        model: "gemini-4-hydrogen",
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: true,
+          _keepaliveIntervalMs: 20,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 500,
+          messages: [{ role: "user", content: "Cancel me mid stream" }],
+        },
+        stream: true,
+        credentials: {
+          connectionId: "conn-cancel-ka",
+          apiKey: "__Secure-1PSID=psid_ck; SAPISID=sapi_ck; __Secure-1PSIDTS=sidts_ck",
+        },
+      });
+      const cancelReader = cancelExecRes.response.body.getReader();
+      await cancelReader.read();
+      await expect(cancelReader.cancel("client closed")).resolves.toBeUndefined();
+      hangPollRelease();
+
+      // 3. Delta-sync falls back to full when AID stream hits 1167 before first token
+      resetSessionStoreForTests();
+      const sKey = "gemini-web:sess_1167_fb";
+      const msgs = [
+        { role: "user", content: "First message" },
+        { role: "assistant", content: "First reply" },
+        { role: "user", content: "Second message" },
+      ];
+      saveConversationState(sKey, {
+        connectionId: "conn-1167",
+        cid: "c_stale_1167",
+        rid: "r_1167",
+        rcid: "rc_1167",
+        model: "gemini-4-hydrogen",
+        turnIndex: 1,
+        sentNonSystemCount: 1,
+        sentNonSystemHash: "dummy",
+      });
+
+      let createIdx = 0;
+      const seenPrompts = [];
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_1167" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          createIdx += 1;
+          return new Response(`[[0,["c","sid_1167_${createIdx}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_1167_${createIdx}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("AID=2")) {
+          seenPrompts.push(Buffer.from(opts.body).toString("utf8"));
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          if (createIdx <= 1) {
+            return new Response(`[[1,["er",null,null,null,null,1167]]]`, { status: 200 });
+          }
+          const okFrame = buildReplyFrameBase64({
+            text: "Recovered full response!",
+            cid: "c_fresh_1167",
+            complete: true,
+          });
+          return new Response(`[[1,["${okFrame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const fbRes = await executor.execute({
+        model: "gemini-4-hydrogen",
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 500,
+          messages: msgs,
+        },
+        stream: false,
+        sessionKey: sKey,
+        credentials: {
+          connectionId: "conn-1167",
+          apiKey: "__Secure-1PSID=psid_1167; SAPISID=sapi_1167; __Secure-1PSIDTS=sidts_1167",
+        },
+      });
+      const fbJson = await fbRes.response.json();
+      expect(fbRes.response.headers.get("x-9router-gemini-session-mode")).toBe("full");
+      expect(fbJson.choices[0].message.content).toBe("Recovered full response!");
+      expect(seenPrompts.length).toBe(2);
+      const decodedFullPrompt = Buffer.from(
+        new URLSearchParams(seenPrompts[1]).get("req0___data__") || "",
+        "base64"
+      ).toString("utf8");
+      expect(decodedFullPrompt).toContain("First message");
+
+      // 4. __sm__ BardErrorInfo TOS_NOT_ACCEPTED (1040) surfaces explicit 403 error instead of opaque 502
+      resetAccountStatesForTests();
+      const tosState = getOrCreateAccountState(
+        "conn-tos-1040",
+        "__Secure-1PSID=psid_tos; SAPISID=sapi_tos; __Secure-1PSIDTS=sidts_tos"
+      );
+      tosState.snlm0e = "AJv_tos";
+      tosState.serverToken = "CAMS_tos";
+      tosState.apiKey = "AIza_tos";
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_tos"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_tos" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          const tosJson = JSON.stringify([
+            [
+              3,
+              {
+                __sm__: {
+                  status: [
+                    [
+                      {
+                        error: {
+                          code: 400,
+                          details: [
+                            {
+                              "@type": "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                              code: "TOS_NOT_ACCEPTED",
+                              userVisibleErrorMessage:
+                                "Review the updated Terms of Service to keep using Gemini. (1040)",
+                            },
+                          ],
+                          status: "FAILED_PRECONDITION",
+                        },
+                      },
+                    ],
+                  ],
+                },
+              },
+            ],
+            [4, ["close"]],
+          ]);
+          return new Response(`${tosJson.length}\n${tosJson}`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const tosGen = runProcessSessionTurn({
+        state: tosState,
+        prompt: "hi",
+        model: "gemini-4-hydrogen",
+        handshakeDelayMs: 0,
+        turnSettleMs: 0,
+        pollConnectTimeoutMs: 500,
+      });
+      await expect(tosGen.next()).rejects.toMatchObject({
+        status: 403,
+        geminiErrorCode: 1040,
+      });
+    });
+
+    it("fast-falls back to full on pre-content 504 in delta mode and retries 1x on fresh channel in full mode", async () => {
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      const executor = new GeminiWebExecutor();
+
+      // 1. Delta mode: run Turn 1 cleanly, then Turn 2 stalls past _firstResponseTimeoutMs -> fast-falls back immediately to full (no redundant 25s same-cid retry) and records delta timeout
+      const deltaKey = "gemini-web:sess_delta_504_keep";
+      let deltaGetCalls = 0;
+      const seenAid2Bodies = [];
+      let releaseHangingPoll = () => {};
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_d504" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_d504_${deltaGetCalls}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_d504_${deltaGetCalls}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("AID=2")) {
+          seenAid2Bodies.push(
+            Buffer.from(new URLSearchParams(String(opts.body)).get("req0___data__") || "", "base64").toString("utf8")
+          );
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          deltaGetCalls += 1;
+          if (deltaGetCalls === 1) {
+            const t1Frame = buildReplyFrameBase64({
+              text: "Reply 1",
+              cid: "c_keep_delta_504",
+              rid: "r_keep_1",
+              rcid: "rc_keep_1",
+              complete: true,
+            });
+            return new Response(`[[1,["${t1Frame}"]]]`, { status: 200 });
+          }
+          if (deltaGetCalls === 2) {
+            return new Response(
+              new ReadableStream({
+                start(ctrl) {
+                  const closeNow = () => {
+                    try { ctrl.close(); } catch {}
+                  };
+                  opts?.signal?.addEventListener?.("abort", closeNow, { once: true });
+                  releaseHangingPoll = closeNow;
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          const okFrame = buildReplyFrameBase64({
+            text: "Recovered via immediate full fallback!",
+            cid: "c_fresh_after_delta_504",
+            rid: "r_fresh_2",
+            rcid: "rc_fresh_2",
+            complete: true,
+          });
+          return new Response(`[[1,["${okFrame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const creds504 = {
+        connectionId: "conn-delta-504",
+        apiKey: "__Secure-1PSID=psid_d504; SAPISID=sapi_d504; __Secure-1PSIDTS=sidts_d504",
+      };
+      const t1Res = await executor.execute({
+        model: "gemini-4-hydrogen",
+        sessionKey: deltaKey,
+        stream: false,
+        credentials: creds504,
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _firstResponseTimeoutMs: 500,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          messages: [{ role: "user", content: "Turn 1" }],
+        },
+      });
+      await t1Res.response.json();
+
+      const deltaRes = await executor.execute({
+        model: "gemini-4-hydrogen",
+        sessionKey: deltaKey,
+        stream: false,
+        credentials: creds504,
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _firstResponseTimeoutMs: 35,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          messages: [
+            { role: "user", content: "Turn 1" },
+            { role: "assistant", content: "Reply 1" },
+            { role: "user", content: "Turn 2" },
+          ],
+        },
+      });
+      releaseHangingPoll();
+      const deltaJson = await deltaRes.response.json();
+      expect(deltaRes.response.headers.get("x-9router-gemini-session-mode")).toBe("full");
+      expect(deltaRes.response.headers.get("x-9router-gemini-cid")).toBe("c_fresh_after_delta_504".slice(0, 20));
+      expect(deltaJson.choices[0].message.content).toBe("Recovered via immediate full fallback!");
+      expect(seenAid2Bodies).toHaveLength(3);
+      expect(seenAid2Bodies[1]).toContain("c_keep_delta_504");
+      expect(seenAid2Bodies[2]).not.toContain("c_keep_delta_504");
+      const accState = getOrCreateAccountState(creds504.connectionId, creds504.apiKey);
+      expect(accState.consecutiveDeltaTimeouts).toBe(1);
+
+      // 2. Full mode: pre-content 504 retries 1x on a fresh WebChannel
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      let fullGetCalls = 0;
+      let releaseFullHang = () => {};
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_f504" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_f504_${fullGetCalls}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_f504_${fullGetCalls}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          fullGetCalls += 1;
+          if (fullGetCalls === 1) {
+            return new Response(
+              new ReadableStream({
+                start(ctrl) {
+                  const closeNow = () => {
+                    try { ctrl.close(); } catch {}
+                  };
+                  opts?.signal?.addEventListener?.("abort", closeNow, { once: true });
+                  releaseFullHang = closeNow;
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          const okFrame = buildReplyFrameBase64({
+            text: "Recovered full after 504!",
+            cid: "c_fresh_full_504",
+            complete: true,
+          });
+          return new Response(`[[1,["${okFrame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const fullRes = await executor.execute({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        credentials: {
+          connectionId: "conn-full-504",
+          apiKey: "__Secure-1PSID=psid_f504; SAPISID=sapi_f504; __Secure-1PSIDTS=sidts_f504",
+        },
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _firstResponseTimeoutMs: 35,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          messages: [{ role: "user", content: "Hello fresh full retry" }],
+        },
+      });
+      releaseFullHang();
+      const fullJson = await fullRes.response.json();
+      expect(fullGetCalls).toBe(2);
+      expect(fullJson.choices[0].message.content).toBe("Recovered full after 504!");
+
+      // 3. Mid-thought idle guard (`thoughtIdleTimeoutMs`) & pre-text mid-stream SSE retry
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      let thoughtCalls = 0;
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_t504" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_t504_${thoughtCalls}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_t504_${thoughtCalls}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          thoughtCalls += 1;
+          if (thoughtCalls === 1) {
+            return new Response(
+              new ReadableStream({
+                start(ctrl) {
+                  const tFrame = buildReplyFrameBase64({
+                    text: null,
+                    thought: "Initial thought...",
+                    cid: "c_thought_stall",
+                    complete: false,
+                  });
+                  ctrl.enqueue(new TextEncoder().encode(`[[1,["${tFrame}"]]]`));
+                  opts?.signal?.addEventListener?.(
+                    "abort",
+                    () => {
+                      try { ctrl.close(); } catch {}
+                    },
+                    { once: true }
+                  );
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          const okFrame = buildReplyFrameBase64({
+            text: "Answer after mid-thought recovery!",
+            thought: "Fresh thought",
+            cid: "c_thought_rec",
+            complete: true,
+          });
+          return new Response(`[[1,["${okFrame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const midStreamRes = await executor.execute({
+        model: "gemini-4-hydrogen-high",
+        stream: true,
+        credentials: {
+          connectionId: "conn-thought-504",
+          apiKey: "__Secure-1PSID=psid_t504; SAPISID=sapi_t504; __Secure-1PSIDTS=sidts_t504",
+        },
+        body: {
+          model: "gemini-4-hydrogen-high",
+          stream: true,
+          _firstResponseTimeoutMs: 500,
+          _thoughtIdleTimeoutMs: 45,
+          _keepaliveIntervalMs: 20,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          messages: [{ role: "user", content: "Think then recover mid-stream" }],
+        },
+      });
+      const sseText = await midStreamRes.response.text();
+      expect(thoughtCalls).toBe(2);
+      expect(sseText).toContain("Answer after mid-thought recovery!");
+      expect(sseText).toContain("data: [DONE]");
+    });
+
+    it("cancels unread stream + calls dispatcher.destroy() cleanly in bounded time without 300s hang", async () => {
+      // 1. closeIsolatedResponse destroys dispatcher (instead of close()) and bounds hanging teardown
+      const destroyFn = vi.fn(async () => {});
+      const closeFn = vi.fn(async () => {});
+      const cancelFn = vi.fn(async () => {});
+      const mockResp = {
+        body: { cancel: cancelFn },
+        _isolatedDispatcher: { destroy: destroyFn, close: closeFn },
+      };
+      await closeIsolatedResponse(mockResp);
+      expect(cancelFn).toHaveBeenCalledTimes(1);
+      expect(destroyFn).toHaveBeenCalledTimes(1);
+      expect(closeFn).not.toHaveBeenCalled();
+      expect(mockResp._isolatedDispatcher).toBeUndefined();
+
+      // Hanging destroy() / cancel() still resolves strictly within timeoutMs
+      const start = Date.now();
+      await closeIsolatedResponse(
+        {
+          body: { cancel: () => new Promise(() => {}) },
+          _isolatedDispatcher: { destroy: () => new Promise(() => {}) },
+        },
+        { timeoutMs: 40 }
+      );
+      expect(Date.now() - start).toBeLessThan(350);
+
+      // 2. runProcessSessionTurn long-poll GET held open indefinitely past firstResponseTimeoutMs -> 504 fast & destroys isolated dispatcher
+      resetAccountStatesForTests();
+      const creds = {
+        connectionId: "conn-teardown",
+        apiKey: "__Secure-1PSID=psid_td; SAPISID=sapi_td; __Secure-1PSIDTS=sidts_td",
+      };
+      const st = getOrCreateAccountState(creds.connectionId, creds.apiKey);
+      st.snlm0e = "AJv_td";
+      st.serverToken = "CAMS_td";
+      st.apiKey = "AIza_td";
+
+      const pollDestroySpy = vi.fn(async () => {});
+      const pollNeverCloseTrap = vi.fn(() => new Promise(() => {}));
+      let resolveStalledRead = null;
+      const readerCancelSpy = vi.fn(async () => {
+        if (resolveStalledRead) {
+          resolveStalledRead({ done: true, value: undefined });
+          resolveStalledRead = null;
+        }
+      });
+      let pollSeq = 0;
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_td"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": "gs_td" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST") {
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          pollSeq += 1;
+          const resObj = {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            _isolatedDispatcher: { destroy: pollDestroySpy, close: pollNeverCloseTrap },
+            body: {
+              getReader: () => ({
+                read: () =>
+                  new Promise((resolve) => {
+                    resolveStalledRead = resolve;
+                  }),
+                cancel: readerCancelSpy,
+                releaseLock: () => {},
+              }),
+            },
+          };
+          return resObj;
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const startedAt = Date.now();
+      const consumeHungTurn = async () => {
+        for await (const ev of runProcessSessionTurn({
+          state: st,
+          prompt: "Hold poll open",
+          model: "gemini-4-hydrogen",
+          firstResponseTimeoutMs: 50,
+          pollConnectTimeoutMs: 100,
+          handshakeDelayMs: 0,
+          turnSettleMs: 0,
+        })) {
+          void ev;
+        }
+      };
+
+      await expect(consumeHungTurn()).rejects.toMatchObject({ status: 504 });
+      expect(Date.now() - startedAt).toBeLessThan(800);
+      expect(pollSeq).toBe(1);
+      expect(pollDestroySpy).toHaveBeenCalled();
+      expect(pollNeverCloseTrap).not.toHaveBeenCalled();
+      expect(readerCancelSpy).toHaveBeenCalled();
+    });
+
+    it("activates per-account delta circuit breaker after 2 timeouts, bypasses delta cleanly, and repairs via one-shot full when cooled down", async () => {
+      resetAccountStatesForTests();
+      resetSessionStoreForTests();
+      const executor = new GeminiWebExecutor();
+
+      const creds = {
+        connectionId: "conn-cb",
+        apiKey: "__Secure-1PSID=psid_cb; SAPISID=sapi_cb; __Secure-1PSIDTS=sidts_cb",
+      };
+      const st = getOrCreateAccountState(creds.connectionId, creds.apiKey);
+      expect(isDeltaCooldownActive(st)).toBe(false);
+
+      // 1st delta 504 -> threshold not reached yet
+      const r1 = recordDeltaTimeout(st, 1_000_000);
+      expect(r1.consecutiveDeltaTimeouts).toBe(1);
+      expect(isDeltaCooldownActive(st, 1_000_000)).toBe(false);
+
+      // 2nd delta 504 -> circuit breaker opens for DELTA_COOLDOWN_MS (10m)
+      const r2 = recordDeltaTimeout(st, 1_000_100);
+      expect(r2.consecutiveDeltaTimeouts).toBe(DELTA_TIMEOUT_THRESHOLD);
+      expect(isDeltaCooldownActive(st, 1_000_200)).toBe(true);
+      expect(isDeltaCooldownActive(st, 1_000_100 + DELTA_COOLDOWN_MS + 1)).toBe(false);
+
+      recordDeltaSuccess(st);
+      expect(isDeltaCooldownActive(st, 1_000_200)).toBe(false);
+      expect(st.consecutiveDeltaTimeouts).toBe(0);
+
+      // Seed active session + drive 2 real consecutive delta 504s -> 3rd turn bypasses delta at 0ms
+      const sessKey = "gemini-web:sess_cb_live";
+      let turnCall = 0;
+      const aid2Cids = [];
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_cb" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_cb_${turnCall}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_cb_${turnCall}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("AID=2")) {
+          const decoded = Buffer.from(
+            new URLSearchParams(String(opts.body)).get("req0___data__") || "",
+            "base64"
+          ).toString("utf8");
+          const m = /\bc_[a-z0-9_]+\b/i.exec(decoded);
+          aid2Cids.push(m ? m[0] : null);
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          turnCall += 1;
+          // Call 1 (T1 full), Call 3 (T2 fallback full), Call 5 (T3 fallback full), Call 6 (T4 bypassed delta -> full directly)
+          if (turnCall === 2 || turnCall === 4) {
+            return new Response(
+              new ReadableStream({
+                start(ctrl) {
+                  opts?.signal?.addEventListener?.("abort", () => {
+                    try { ctrl.close(); } catch {}
+                  });
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          const cidName = `c_full_${turnCall}`;
+          const frame = buildReplyFrameBase64({
+            text: `Full answer #${turnCall}`,
+            cid: cidName,
+            rid: `r_${turnCall}`,
+            rcid: `rc_${turnCall}`,
+            complete: true,
+          });
+          return new Response(`[[1,["${frame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const baseOpts = {
+        model: "gemini-4-hydrogen",
+        sessionKey: sessKey,
+        stream: false,
+        credentials: creds,
+      };
+      const execBody = (msgs, firstMs = 40) => ({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        _firstResponseTimeoutMs: firstMs,
+        _handshakeDelayMs: 0,
+        _turnSettleMs: 0,
+        _pollConnectTimeoutMs: 200,
+        messages: msgs,
+      });
+
+      // Turn 1: establishes saved cid `c_full_1`
+      await (await executor.execute({ ...baseOpts, body: execBody([{ role: "user", content: "M1" }], 500) })).response.json();
+      // Turn 2: tries delta (`c_full_1`), 504s -> falls back to `c_full_3` (`consecutiveDeltaTimeouts = 1`)
+      const m2 = [
+        { role: "user", content: "M1" },
+        { role: "assistant", content: "Full answer #1" },
+        { role: "user", content: "M2" },
+      ];
+      await (await executor.execute({ ...baseOpts, body: execBody(m2, 40) })).response.json();
+      expect(st.consecutiveDeltaTimeouts).toBe(1);
+
+      // Turn 3: tries delta (`c_full_3`), 504s -> falls back to `c_full_5` (`consecutiveDeltaTimeouts = 2`, cooldown ACTIVE!)
+      const m3 = [...m2, { role: "assistant", content: "Full answer #3" }, { role: "user", content: "M3" }];
+      await (await executor.execute({ ...baseOpts, body: execBody(m3, 40) })).response.json();
+      expect(st.consecutiveDeltaTimeouts).toBe(2);
+      expect(isDeltaCooldownActive(st)).toBe(true);
+
+      // Turn 4: MUST bypass delta completely (0ms stall -> single full call directly!)
+      const aid2BeforeT4 = aid2Cids.length;
+      const m4 = [...m3, { role: "assistant", content: "Full answer #5" }, { role: "user", content: "M4" }];
+      const t4Res = await executor.execute({ ...baseOpts, body: execBody(m4, 40) });
+      await t4Res.response.json();
+      expect(t4Res.response.headers.get("x-9router-gemini-session-mode")).toBe("full");
+      expect(aid2Cids.slice(aid2BeforeT4)).toEqual([null]);
+
+      // Tool auto-repair under active cooldown sends conversation=null (one-shot full) instead of stalled delta
+      const repairAid2Cids = [];
+      let repairSeq = 0;
+      let capturedNonce = "";
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) {
+          return new Response(buildAppPageHtml({ snlm0e: "AJv_cb" }), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response(`[[0,["c","sid_rep_${repairSeq}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_rep_${repairSeq}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("AID=2")) {
+          const decoded = Buffer.from(
+            new URLSearchParams(String(opts.body)).get("req0___data__") || "",
+            "base64"
+          ).toString("utf8");
+          const mCid = /\bc_rep_[a-z0-9_]+\b/i.exec(decoded);
+          repairAid2Cids.push(mCid ? mCid[0] : null);
+          const mNonce = /"_nonce":\s*"([^"]+)"/.exec(decoded);
+          if (mNonce) capturedNonce = mNonce[1];
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          repairSeq += 1;
+          const reply =
+            repairSeq === 1
+              ? `<tool>{"name":"write","arguments":{"path":"x.txt","content":"broken`
+              : `<tool>{"name":"write","arguments":{"path":"x.txt","content":"ok"},"_nonce":"${capturedNonce}"}</tool>`;
+          const frame = buildReplyFrameBase64({
+            text: reply,
+            cid: `c_rep_${repairSeq}`,
+            rid: `r_rep_${repairSeq}`,
+            rcid: `rc_rep_${repairSeq}`,
+            complete: true,
+          });
+          return new Response(`[[1,["${frame}"]]]`, { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const repRes = await executor.execute({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        credentials: creds,
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "write",
+                parameters: { type: "object", required: ["path", "content"], properties: { path: { type: "string" }, content: { type: "string" } } },
+              },
+            },
+          ],
+          messages: [{ role: "user", content: "Write x.txt" }],
+        },
+      });
+      const repJson = await repRes.response.json();
+      expect(repRes.response.headers.get("x-9router-gemini-tool-repaired")).toBe("1");
+      expect(repJson.choices[0].finish_reason).toBe("tool_calls");
+      // Repair ran with conversation=null (did NOT pass c_rep_1)
+      expect(repairAid2Cids).toEqual([null, null]);
+    });
+  });
+
+  describe("16. Safety filter mid-stream separation & session anti-amnesia", () => {
+    it("emits safety_blocked event and inserts \\n\\n separator when Gemini safety filter interrupts mid-sentence or replaces snapshot", async () => {
+      const creds = {
+        connectionId: "conn-safety-stream",
+        apiKey: "__Secure-1PSID=psid_saf; SAPISID=sapi_saf; __Secure-1PSIDTS=sidts_saf",
+      };
+      const accountState = getOrCreateAccountState(creds.connectionId, creds.apiKey);
+
+      let pollHit = 0;
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) return new Response(buildAppPageHtml({ snlm0e: "AJv_saf" }), { status: 200 });
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          return new Response('[[0,["c","sid_saf"]]]', {
+            status: 200,
+            headers: { "x-http-session-id": "gs_saf" },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST") {
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          pollHit += 1;
+          const f1 = buildReplyFrameBase64({
+            text: "User-Agent: Mozilla/5.0 (Windows NT 10",
+            cid: "c_saf_stream",
+            rid: "r_saf_1",
+            rcid: "rc_saf_1",
+            complete: false,
+          });
+          // Second frame shrinks snapshot completely to Google's safety message
+          const f2 = buildReplyFrameBase64({
+            text: "This request was blocked by Gemini's filters.",
+            cid: "c_saf_stream",
+            rid: "r_saf_1",
+            rcid: "rc_saf_1",
+            complete: true,
+          });
+          return new Response(wrapWireFrames(pollHit === 1 ? [f1, f2] : []), { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      await ensureAccountReady(accountState);
+
+      const events = [];
+      for await (const ev of runGeminiWebChatTurn({
+        state: accountState,
+        prompt: "Write HTTP helper",
+        model: "gemini-4-hydrogen",
+        handshakeDelayMs: 0,
+        turnSettleMs: 0,
+        pollConnectTimeoutMs: 200,
+      })) {
+        events.push(ev);
+      }
+
+      const safetyEvents = events.filter((e) => e.type === "safety_blocked");
+      expect(safetyEvents).toHaveLength(1);
+      expect(safetyEvents[0].notice).toBe("This request was blocked by Gemini's filters.");
+
+      const fullOut = events
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      expect(fullOut).toBe(
+        "User-Agent: Mozilla/5.0 (Windows NT 10\n\nThis request was blocked by Gemini's filters."
+      );
+    });
+
+    it("skips Auto-Repair, clears poisoned cid from sessionStore, and forces full handoff on next turn after mid-turn safety block", async () => {
+      const creds = {
+        connectionId: "conn-safety-amnesia",
+        apiKey: "__Secure-1PSID=psid_am; SAPISID=sapi_am; __Secure-1PSIDTS=sidts_am",
+        providerSpecificData: { historyCleanup: "auto" },
+      };
+      const executor = new GeminiWebExecutor();
+
+      let turnCounter = 0;
+      let capturedNonce = "";
+      let resolveAid2 = null;
+      let aid2Promise = null;
+      const aid2Cids = [];
+      const aid2Prompts = [];
+      const deletedCids = [];
+
+      setGeminiWebFetchForTests(async (url, opts) => {
+        const sUrl = String(url);
+        if (sUrl.includes("/app")) return new Response(buildAppPageHtml({ snlm0e: "AJv_am" }), { status: 200 });
+        if (sUrl.includes("rpcids=otAQ7b")) {
+          return new Response(buildOtAQ7bResponse(ACCOUNT_STATUS_AVAILABLE), { status: 200 });
+        }
+        if (sUrl.includes("rpcids=GzXR5e")) {
+          const rawFreq = decodeURIComponent(String(opts?.body || ""));
+          const cidMatch = /\bc_safety_[a-z0-9_]+\b/i.exec(rawFreq);
+          if (cidMatch) deletedCids.push(cidMatch[0]);
+          return new Response(`)]}'\n\n[["wrb.fr","GzXR5e","[]"]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && opts?.body === "count=0") {
+          aid2Promise = new Promise((resolve) => {
+            resolveAid2 = resolve;
+          });
+          return new Response(`[[0,["c","sid_am_${turnCounter}"]]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gs_am_${turnCounter}` },
+          });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "POST" && sUrl.includes("AID=2")) {
+          const decoded = Buffer.from(
+            new URLSearchParams(String(opts.body)).get("req0___data__") || "",
+            "base64"
+          ).toString("utf8");
+          const mCid = /\bc_safety_[a-z0-9_]+\b/i.exec(decoded);
+          aid2Cids.push(mCid ? mCid[0] : null);
+          aid2Prompts.push(decoded);
+          const mNonce = /"_nonce":\s*"([^"]+)"/.exec(decoded);
+          if (mNonce) capturedNonce = mNonce[1];
+          resolveAid2?.();
+          return new Response(`[[1,["noop"]]]`, { status: 200 });
+        }
+        if (sUrl.includes("processSession") && opts?.method === "GET") {
+          if (aid2Promise) await aid2Promise;
+          turnCounter += 1;
+          if (turnCounter === 1) {
+            const payload =
+              `<tool>{"name":"write","arguments":{"path":"LoginDemo.csproj","content":"<Project/>"},"_nonce":"${capturedNonce}"}</tool>` +
+              `<tool>{"name":"write","arguments":{"path":"Services\\\\HttpSessionBase.cs","content":"Mozilla/5.0 (Windows NT 10This request was blocked by Gemini's filters.`;
+            const f1 = buildReplyFrameBase64({
+              text: payload,
+              cid: "c_safety_1",
+              rid: "r_safety_1",
+              rcid: "rc_safety_1",
+              complete: true,
+            });
+            return new Response(wrapWireFrames([f1]), { status: 200 });
+          }
+          const okFollowUp = `<tool>{"name":"write","arguments":{"path":"Services\\\\HttpSessionBase.cs","content":"public class HttpSessionBase {}"},"_nonce":"${capturedNonce}"}</tool>`;
+          const f2 = buildReplyFrameBase64({
+            text: okFollowUp,
+            cid: "c_safety_2",
+            rid: "r_safety_2",
+            rcid: "rc_safety_2",
+            complete: true,
+          });
+          return new Response(wrapWireFrames([f2]), { status: 200 });
+        }
+        return new Response(`[[1,["noop"]]]`, { status: 200 });
+      });
+
+      const tools = [
+        {
+          type: "function",
+          function: {
+            name: "write",
+            parameters: {
+              type: "object",
+              required: ["path", "content"],
+              properties: { path: { type: "string" }, content: { type: "string" } },
+            },
+          },
+        },
+      ];
+      const originalUserTask = "Code project hoan chinh C# HttpClient login LoginDemo";
+
+      const t1 = await executor.execute({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        credentials: creds,
+        explicitSessionId: "sess-safety-amnesia",
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          tools,
+          messages: [{ role: "user", content: originalUserTask }],
+        },
+      });
+
+      const t1Json = await t1.response.json();
+      expect(t1Json.choices[0].finish_reason).toBe("tool_calls");
+      expect(t1Json.choices[0].message.tool_calls).toHaveLength(1);
+      expect(t1Json.choices[0].message.content).toContain("This request was blocked by Gemini's filters.");
+      expect(t1Json.choices[0].message.content).not.toContain("<tool");
+      expect(t1Json.choices[0].message.content).not.toContain("HttpSessionBase.cs");
+
+      // Auto-Repair MUST be skipped on safety_blocked -> still only 1 AID=2 call!
+      expect(aid2Cids).toEqual([null]);
+
+      // Poisoned cid c_safety_1 MUST NOT be persisted into sessionStore!
+      expect(getConversationState("sess-safety-amnesia", creds.connectionId, "gemini-4-hydrogen")).toBeNull();
+      // Wait cleanly for fire-and-forget cleanup (resolves localDb proxy lookup + GzXR5e)
+      for (let i = 0; i < 40 && !deletedCids.includes("c_safety_1"); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(deletedCids).toContain("c_safety_1");
+
+      // Turn 2 sends tool result -> MUST run `full` handoff with originalUserTask instead of empty delta!
+      const t2 = await executor.execute({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        credentials: creds,
+        explicitSessionId: "sess-safety-amnesia",
+        body: {
+          model: "gemini-4-hydrogen",
+          stream: false,
+          _handshakeDelayMs: 0,
+          _turnSettleMs: 0,
+          _pollConnectTimeoutMs: 200,
+          tools,
+          messages: [
+            { role: "user", content: originalUserTask },
+            t1Json.choices[0].message,
+            {
+              role: "tool",
+              tool_call_id: t1Json.choices[0].message.tool_calls[0].id,
+              content: "Wrote LoginDemo.csproj cleanly.",
+            },
+          ],
+        },
+      });
+
+      expect(t2.response.status).toBe(200);
+      expect(t2.response.headers.get("x-9router-gemini-session-mode")).toBe("full");
+      expect(aid2Cids).toEqual([null, null]);
+      expect(aid2Prompts[1]).toContain(originalUserTask);
     });
   });
 });

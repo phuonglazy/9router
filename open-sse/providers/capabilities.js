@@ -855,6 +855,9 @@ function refine(base, provider, model) {
     result.audioInput = true;
     result.videoInput = true;
     result.reasoning = true;
+    result.tools = true;
+    result.contextWindow = Math.max(result.contextWindow || 0, 400000);
+    result.maxOutput = Math.max(result.maxOutput || 0, 64000);
   }
 
   // Muse Web supports vision, PDF/document attachments, prompt-emulated tool calling,

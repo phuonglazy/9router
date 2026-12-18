@@ -95,9 +95,20 @@ async function resolveCloakLaunch() {
   return state.cloakLaunch;
 }
 
+function hasActivePoolOps() {
+  for (const pooled of state.contexts.values()) {
+    if ((pooled?.activeOps || 0) > 0) return true;
+  }
+  return false;
+}
+
 function resetIdleTimer() {
   if (state.idleTimer) clearTimeout(state.idleTimer);
   state.idleTimer = setTimeout(() => {
+    if (hasActivePoolOps()) {
+      resetIdleTimer();
+      return;
+    }
     void shutdownPool("idle-timeout");
   }, POOL_IDLE_TIMEOUT_MS);
   state.idleTimer.unref?.();
@@ -106,6 +117,10 @@ function resetIdleTimer() {
 function evictStaleContexts() {
   const now = Date.now();
   for (const [key, pooled] of state.contexts) {
+    if ((pooled.activeOps || 0) > 0) {
+      pooled.lastUsed = now;
+      continue;
+    }
     if (now - pooled.lastUsed > CONTEXT_TTL_MS) {
       console.log(
         "[BrowserPool] Evicted stale context",
@@ -336,6 +351,21 @@ async function createWarmupPage(context, warmupUrl) {
   }
 }
 
+async function withCloseTimeout(promise, timeoutMs = 5000) {
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.resolve(promise).catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 /**
  * Acquire (or reuse) a browser context for `key`. Options:
  *   cookieDomain      — domain to seed cookieString on (required with cookieString)
@@ -387,9 +417,9 @@ export async function acquireBrowserContext(key, options) {
     // the browser we obtained is now closed. Close our temp context and
     // throw so the caller knows to retry.
     if (currentBrowser(headless) !== browser) {
-      await context.close().catch(() => {});
+      await withCloseTimeout(context.close?.(), 5000);
       if (warmupPage) {
-        await warmupPage.close().catch(() => {});
+        await withCloseTimeout(warmupPage.close?.(), 5000);
       }
       throw new Error("Pool shut down during context creation");
     }
@@ -400,6 +430,7 @@ export async function acquireBrowserContext(key, options) {
       warmupPage,
       lastUsed: Date.now(),
       isStealth,
+      activeOps: 0,
     };
     state.contexts.set(poolKey, pooled);
     state.metrics.contextsCreated++;
@@ -421,6 +452,61 @@ export async function openPage(pooled) {
   return pooled.context.newPage();
 }
 
+/**
+ * Refresh `lastUsed` and the pool idle timer for a live context.
+ * Returns `false` if the context is missing or its backing browser disconnected.
+ */
+export function touchBrowserContext(key) {
+  if (!key) return false;
+  const resolvedKey = [key, `headless:${key}`, `headed:${key}`].find((candidate) =>
+    state.contexts.has(candidate)
+  );
+  if (!resolvedKey) return false;
+  const pooled = state.contexts.get(resolvedKey);
+  if (!pooled) return false;
+
+  const isHeadless = !resolvedKey.startsWith("headed:");
+  const browser = isHeadless ? state.browser : state.headedBrowser;
+  if (browser && typeof browser.isConnected === "function" && !browser.isConnected()) {
+    return false;
+  }
+
+  const now = Date.now();
+  pooled.lastUsed = now;
+  state.lastActivity = now;
+  resetIdleTimer();
+  return true;
+}
+
+/**
+ * Pin a pooled context while an active turn is in flight so neither the pool
+ * idle-timeout nor context TTL eviction closes it mid-response. Returns an
+ * idempotent `unpin()` callback.
+ */
+export function pinBrowserContext(key) {
+  if (!key) return () => {};
+  const resolvedKey = [key, `headless:${key}`, `headed:${key}`].find((candidate) =>
+    state.contexts.has(candidate)
+  );
+  if (!resolvedKey) return () => {};
+  const pooled = state.contexts.get(resolvedKey);
+  if (!pooled) return () => {};
+
+  pooled.activeOps = (pooled.activeOps || 0) + 1;
+  touchBrowserContext(resolvedKey);
+
+  let unpinned = false;
+  return () => {
+    if (unpinned) return;
+    unpinned = true;
+    pooled.activeOps = Math.max(0, (pooled.activeOps || 1) - 1);
+    const now = Date.now();
+    pooled.lastUsed = now;
+    state.lastActivity = now;
+    resetIdleTimer();
+  };
+}
+
 export async function releaseBrowserContext(key) {
   const resolvedKey = [key, `headless:${key}`, `headed:${key}`].find((candidate) =>
     state.contexts.has(candidate)
@@ -430,11 +516,7 @@ export async function releaseBrowserContext(key) {
   if (!pooled) return;
   state.contexts.delete(resolvedKey);
   state.metrics.contextsReleased++;
-  try {
-    await pooled.context.close();
-  } catch {
-    /* ignore */
-  }
+  await withCloseTimeout(pooled.context.close?.(), 5000);
   if (state.contexts.size === 0) {
     await shutdownPool("last-context-closed");
   }
@@ -454,27 +536,15 @@ export async function shutdownPool(reason) {
   }
   state.pendingContexts.clear();
   for (const [key, pooled] of state.contexts) {
-    try {
-      await pooled.context.close();
-    } catch {
-      /* ignore */
-    }
+    await withCloseTimeout(pooled.context.close?.(), 5000);
     state.contexts.delete(key);
   }
   if (state.browser) {
-    try {
-      await state.browser.close();
-    } catch {
-      /* ignore */
-    }
+    await withCloseTimeout(state.browser.close?.(), 5000);
     state.browser = null;
   }
   if (state.headedBrowser) {
-    try {
-      await state.headedBrowser.close();
-    } catch {
-      /* ignore */
-    }
+    await withCloseTimeout(state.headedBrowser.close?.(), 5000);
     state.headedBrowser = null;
   }
   state.launching = null;
@@ -506,6 +576,27 @@ export function getBrowserPoolMetrics() {
 /** Test-only: reset cumulative metrics so assertions start from a clean slate. */
 export function __resetBrowserPoolMetricsForTest() {
   state.metrics = createBrowserPoolMetrics();
+}
+
+/** Test-only: seed a mock context and browser to exercise pool pinning/eviction deterministically. */
+export function __seedBrowserContextForTest(poolKey, context, { isHeadless = true, browser = null } = {}) {
+  if (browser) {
+    if (isHeadless) state.browser = browser;
+    else state.headedBrowser = browser;
+  }
+  const pooled = {
+    id: poolKey,
+    context,
+    warmupPage: null,
+    lastUsed: Date.now(),
+    isStealth: false,
+    activeOps: 0,
+  };
+  state.contexts.set(poolKey, pooled);
+  state.lastActivity = Date.now();
+  resetIdleTimer();
+  startEvictTimer();
+  return pooled;
 }
 
 export async function readPageResponseBody(response) {

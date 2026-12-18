@@ -1063,6 +1063,12 @@ export function claimPendingDeletes(limit = 5) {
   return available.map((item) => ({ ...item }));
 }
 
+export function releasePendingDelete(cid) {
+  const cleanCid = typeof cid === "string" ? cid.trim() : "";
+  if (!cleanCid) return false;
+  return inFlightDeletes.delete(cleanCid);
+}
+
 export function completePendingDelete(cid) {
   ensureLoadedFromDisk();
   const cleanCid = typeof cid === "string" ? cid.trim() : "";

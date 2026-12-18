@@ -17,7 +17,11 @@ import {
   isMissingBrowserExecutable,
   resolveSystemChromeExecutable,
 } from "./browserExecutableCheck.js";
-import { acquireBrowserContext, releaseBrowserContext } from "../services/browserPool.js";
+import {
+  acquireBrowserContext,
+  releaseBrowserContext,
+  touchBrowserContext,
+} from "../services/browserPool.js";
 import {
   getToolNonce,
   hasMalformedToolBlock,
@@ -59,6 +63,7 @@ import {
   hasUsableToolCall,
   looksLikeRefusedPlan,
   parseShellToolCalls,
+  selectShellTool,
 } from "./muse-web/shellToolCalls.js";
 import {
   clearMuseConnectionConversationState,
@@ -75,9 +80,16 @@ import { ensureMuseCleanupSweeperStarted } from "./muse-web/sessionCleanup.js";
 import {
   acquireAccountLease,
   acquireMuseTab,
+  evaluateWithTimeout,
+  isAccountBusy,
+  isMuseDeltaCooldownActive,
+  isThreadOpenInWarmTab,
   MuseWebLeaseTimeoutError,
+  recordMuseDeltaStall,
+  recordMuseDeltaSuccess,
   releaseMuseTab,
   resolveMuseAccountKey,
+  withBoundedTimeout,
 } from "./muse-web/tabPool.js";
 import * as dom from "./muse-web/dom.js";
 
@@ -90,11 +102,16 @@ const DEFAULT_MODEL_ID = "muse-chat";
 const PAGE_READY_TIMEOUT_MS = 45000;
 const POLL_INTERVAL_MS = 300;
 const STABLE_POLLS_DONE = 4;
-const STABLE_POLLS_FORCE = 12;
-const STALL_AFTER_MS = 15000;
+const STABLE_POLLS_FORCE = 150;
+const STALL_AFTER_MS = 30000;
 const FIRST_TOKEN_TIMEOUT_MS = 45000;
 const CHAT_TIMEOUT_MS = 300000;
 const THREAD_URL_SETTLE_MS = 1200;
+const SSE_KEEPALIVE_INTERVAL_MS = 10000;
+const SSE_KEEPALIVE_COMMENT = ": muse-keepalive\n\n";
+const MAX_CONSECUTIVE_EVAL_ERRORS = 8;
+const MAX_CONSECUTIVE_EVAL_TIMEOUTS = 3;
+const DEFAULT_EVAL_TIMEOUT_MS = 10000;
 
 const MEDIA_GRACE = { video: 90000, image: 8000 };
 const OVERRUN_FACTOR = 2.5;
@@ -112,6 +129,183 @@ const sleep = (ms) =>
     const t = setTimeout(resolve, ms);
     t.unref?.();
   });
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      signal?.removeEventListener?.("abort", done);
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref?.();
+    signal?.addEventListener?.("abort", done, { once: true });
+  });
+}
+
+export function findTailAlignedDelta(emitted, text, last = null) {
+  if (!emitted) return { delta: text, nextEmitted: text };
+  if (text.startsWith(emitted)) {
+    return { delta: text.slice(emitted.length), nextEmitted: text };
+  }
+
+  // Exact suffix anchor of `emitted` (never uses an unverified skip offset):
+  // locates where our last emitted suffix lands inside re-rendered `text`.
+  for (const anchorLen of [48, 32, 24, 16, 10]) {
+    if (emitted.length < anchorLen) continue;
+    const anchor = emitted.slice(-anchorLen);
+    const idx = text.lastIndexOf(anchor);
+    if (idx !== -1) {
+      const alignedEnd = idx + anchorLen;
+      return {
+        delta: alignedEnd < text.length ? text.slice(alignedEnd) : "",
+        nextEmitted: text,
+      };
+    }
+  }
+
+  // Whitespace-tolerant anchor fallback for Markdown/DOM whitespace normalization.
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
+  const normEmitted = norm(emitted);
+  if (normEmitted.length >= 8) {
+    const tailNorm = normEmitted.slice(-Math.min(normEmitted.length, 24));
+    let stripped = "";
+    const idxMap = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (/\s/.test(ch)) {
+        if (stripped.length > 0 && stripped[stripped.length - 1] !== " ") {
+          stripped += " ";
+          idxMap.push(i);
+        }
+      } else {
+        stripped += ch;
+        idxMap.push(i);
+      }
+    }
+    const nIdx = stripped.lastIndexOf(tailNorm);
+    if (nIdx !== -1) {
+      const endNormPos = nIdx + tailNorm.length;
+      const rawEnd = endNormPos < idxMap.length ? idxMap[endNormPos] : text.length;
+      return {
+        delta: rawEnd < text.length ? text.slice(rawEnd) : "",
+        nextEmitted: text,
+      };
+    }
+  }
+
+  if (last !== null && text.startsWith(last) && text.length > last.length) {
+    return { delta: text.slice(last.length), nextEmitted: text };
+  }
+
+  // Short-burst recovery when draft prose was revised early: snap forward to
+  // whitespace so the stream never splices into the middle of a new word.
+  if (last !== null && text.length > last.length && text.length > emitted.length) {
+    let pos = Math.max(emitted.length, last.length);
+    while (pos < text.length && !/\s/.test(text[pos])) {
+      pos += 1;
+    }
+    while (pos < text.length && /\s/.test(text[pos])) {
+      pos += 1;
+    }
+    if (pos < text.length) {
+      return { delta: text.slice(pos), nextEmitted: text };
+    }
+  }
+
+  return { delta: "", nextEmitted: emitted };
+}
+
+function isClosedTargetError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes("target page, context or browser has been closed") ||
+    msg.includes("target closed") ||
+    msg.includes("page closed") ||
+    msg.includes("browser has been closed") ||
+    msg.includes("context has been closed") ||
+    msg.includes("session closed")
+  );
+}
+
+function createSafeSseWriter(controller, encoder) {
+  let closed = false;
+  let keepaliveTimer = null;
+
+  const stopKeepalive = () => {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+
+  const enqueue = (rawText) => {
+    if (closed) return false;
+    try {
+      controller.enqueue(encoder.encode(rawText));
+      return true;
+    } catch {
+      closed = true;
+      stopKeepalive();
+      return false;
+    }
+  };
+
+  const startKeepalive = (intervalMs = SSE_KEEPALIVE_INTERVAL_MS) => {
+    stopKeepalive();
+    const delay = Number(intervalMs);
+    if (!Number.isFinite(delay) || delay <= 0) return;
+    keepaliveTimer = setInterval(() => {
+      enqueue(SSE_KEEPALIVE_COMMENT);
+    }, delay);
+    keepaliveTimer.unref?.();
+  };
+
+  const close = () => {
+    stopKeepalive();
+    if (closed) return;
+    closed = true;
+    try {
+      controller.close();
+    } catch {
+      /* stream already closed or cancelled */
+    }
+  };
+
+  return {
+    enqueue,
+    startKeepalive,
+    stopKeepalive,
+    close,
+  };
+}
+
+const museCleanupAccounts = new Map();
+
+export async function resolveMuseCleanupConnection(targetConnectionId, handle = null) {
+  const lookupKey = targetConnectionId || "__default__";
+  const entry =
+    museCleanupAccounts.get(lookupKey) ||
+    (!targetConnectionId ? museCleanupAccounts.values().next().value || null : null);
+  if (!entry || !entry.cookieHeader) return { missing: true };
+  if (
+    isAccountBusy(entry.accountKey) ||
+    isThreadOpenInWarmTab(entry.accountKey, handle?.sessionId)
+  ) {
+    return { defer: true };
+  }
+  try {
+    const { default: WebSocketCtor } = await import("ws");
+    return { cookieHeader: entry.cookieHeader, WebSocketCtor };
+  } catch {
+    return { missing: true, reason: "ws_unavailable" };
+  }
+}
+
+export function resetMuseCleanupRegistryForTests() {
+  museCleanupAccounts.clear();
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -232,17 +426,28 @@ function buildDefaultAttachmentPrompt(attachments) {
   return allImages ? "Describe this image." : "Analyze the attached file(s).";
 }
 
-async function waitForThreadReady(page, timeoutMs = PAGE_READY_TIMEOUT_MS) {
+async function waitForThreadReady(
+  page,
+  timeoutMs = PAGE_READY_TIMEOUT_MS,
+  signal = undefined,
+  { evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS } = {}
+) {
   const deadline = Date.now() + timeoutMs;
   let state = {};
   while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("Request aborted", "AbortError");
+    }
     try {
-      state = (await page.evaluate(dom.PAGE_STATE)) || {};
+      state = (await evaluateWithTimeout(page, dom.PAGE_STATE, { timeoutMs: evalTimeoutMs, signal })) || {};
       if (state.ready) return state;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       /* page navigating — poll again */
     }
-    await sleep(200);
+    await sleepAbortable(200, signal);
   }
   const head = (state.head || "").toLowerCase();
   if (dom.LOGIN_HINTS.some((h) => head.includes(h))) {
@@ -251,9 +456,13 @@ async function waitForThreadReady(page, timeoutMs = PAGE_READY_TIMEOUT_MS) {
   throw new MuseWebTimeoutError("muse.ai page did not become ready");
 }
 
-async function readChatState(page, localRequestId = null) {
+async function readChatState(
+  page,
+  localRequestId = null,
+  { signal = undefined, evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS } = {}
+) {
   const script = localRequestId ? dom.readChatStateScript(localRequestId) : dom.CHAT_STATE;
-  const state = (await page.evaluate(script)) || {};
+  const state = (await evaluateWithTimeout(page, script, { timeoutMs: evalTimeoutMs, signal })) || {};
   if (state.rateLimited) {
     throw new MuseWebQuotaError(
       `muse.ai reports the account is out of quota: ${state.rateLimitText || "rate limit reached"}`
@@ -262,37 +471,67 @@ async function readChatState(page, localRequestId = null) {
   return state;
 }
 
-async function denyApprovals(page) {
-  await page.evaluate(dom.DENY_APPROVALS);
+async function denyApprovals(page, signal = undefined, evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS) {
+  await evaluateWithTimeout(page, dom.DENY_APPROVALS, { timeoutMs: evalTimeoutMs, signal });
 }
 
-async function sendPrompt(page, prompt) {
+async function sendPrompt(
+  page,
+  prompt,
+  { signal = undefined, evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS } = {}
+) {
   // A reused warm tab can still be finishing the previous reply (Send replaced by
   // Stop) or holding a leftover draft, both of which make the click a no-op.
   const deadlineFill = Date.now() + 15000;
   while (Date.now() < deadlineFill) {
-    const state = (await page.evaluate(dom.COMPOSER_STATE).catch(() => null)) || {};
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("Request aborted", "AbortError");
+    }
+    const state =
+      (await evaluateWithTimeout(page, dom.COMPOSER_STATE, { timeoutMs: evalTimeoutMs, signal }).catch(
+        () => null
+      )) || {};
     // Unknown page shape: proceed with the plain fill/click path.
     if (typeof state.hasInput !== "boolean") break;
     if (state.hasInput && !state.generating) {
       if (typeof state.value === "string" && state.value.trim()) {
-        await page.evaluate(dom.fillInputScript("")).catch(() => null);
+        await evaluateWithTimeout(page, dom.fillInputScript(""), {
+          timeoutMs: evalTimeoutMs,
+          signal,
+        }).catch(() => null);
       }
       break;
     }
-    await sleep(150);
+    await sleepAbortable(150, signal);
   }
 
-  const res = await page.evaluate(dom.fillInputScript(prompt));
+  const res = await evaluateWithTimeout(page, dom.fillInputScript(prompt), {
+    timeoutMs: evalTimeoutMs,
+    signal,
+  });
   if (!res?.ok) throw new MuseWebUpstreamError(`cannot fill muse.ai chat input: ${res?.err}`);
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    if ((await page.evaluate(dom.CLICK_SEND)) === "clicked") return;
-    await sleep(100);
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("Request aborted", "AbortError");
+    }
+    if ((await evaluateWithTimeout(page, dom.CLICK_SEND, { timeoutMs: evalTimeoutMs, signal })) === "clicked") {
+      return;
+    }
+    await sleepAbortable(100, signal);
   }
-  await page.keyboard.press("Enter");
-  await sleep(500);
-  if (!(await page.evaluate(dom.INPUT_EMPTY))) {
+  await withBoundedTimeout(
+    () => page.keyboard.press("Enter"),
+    5000,
+    "muse.ai keyboard.press(Enter) timed out",
+    { signal }
+  );
+  await sleepAbortable(500, signal);
+  if (!(await evaluateWithTimeout(page, dom.INPUT_EMPTY, { timeoutMs: evalTimeoutMs, signal }))) {
     throw new MuseWebUpstreamError("send button not found and Enter did not submit");
   }
 }
@@ -415,17 +654,31 @@ async function attachMuseFiles(
   return { attachedCount: attached, uploadedHashes: nextHashes.slice(-32) };
 }
 
-async function resolveImageRef(ref) {
+async function resolveImageRef(ref, signal = undefined) {
   const dataUri = String(ref).match(/^data:(image\/[^;]+);base64,(.+)$/);
   if (dataUri) return { b64: dataUri[2], mime: dataUri[1] };
   if (/^https?:/i.test(ref)) {
-    const r = await fetch(ref, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-        Accept: "image/*",
-      },
-    });
+    const controller = new AbortController();
+    const onParent = () => controller.abort(signal?.reason);
+    signal?.addEventListener?.("abort", onParent, { once: true });
+    const timer = setTimeout(() => {
+      controller.abort(new MuseWebTimeoutError("muse.ai image download timed out"));
+    }, 30000);
+    timer.unref?.();
+    let r;
+    try {
+      r = await fetch(ref, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+          Accept: "image/*",
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onParent);
+    }
     if (!r.ok) return null;
     const buf = Buffer.from(await r.arrayBuffer());
     const mime = (r.headers.get("content-type") || "").split(";")[0].trim() || "image/png";
@@ -435,12 +688,12 @@ async function resolveImageRef(ref) {
   return null;
 }
 
-async function attachImages(page, images) {
+async function attachImages(page, images, signal = undefined) {
   if (!images?.length) return 0;
   let attached = 0;
   let failed = 0;
   for (const [idx, ref] of images.slice(0, MAX_CHAT_ATTACHMENTS).entries()) {
-    const img = await resolveImageRef(ref).catch(() => null);
+    const img = await resolveImageRef(ref, signal).catch(() => null);
     if (!img) {
       failed++;
       continue;
@@ -472,11 +725,15 @@ async function pollChat({
   tab = null,
   hasTools = false,
   localRequestId = null,
+  staleAssistantText = "",
   signal,
   onDelta,
   pollIntervalMs = POLL_INTERVAL_MS,
   firstTokenTimeoutMs = FIRST_TOKEN_TIMEOUT_MS,
   chatTimeoutMs = CHAT_TIMEOUT_MS,
+  stallAfterMs = STALL_AFTER_MS,
+  stablePollsForce = STABLE_POLLS_FORCE,
+  evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS,
 }) {
   const baseCount = base.agentCount || 0;
   const baseText = base.lastText || "";
@@ -489,6 +746,9 @@ async function pollChat({
   const baseUserKey = base.userKey || "";
 
   const started = Date.now();
+  let lastTouchAt = started;
+  let consecutiveEvalErrors = 0;
+  let consecutiveEvalTimeouts = 0;
   let emitted = "";
   let latestText = "";
   let last = null;
@@ -505,23 +765,73 @@ async function pollChat({
       throw new MuseWebQuotaError("muse.ai API returned HTTP 429 (rate limited)");
     }
 
-    const elapsed = Date.now() - started;
+    const now = Date.now();
+    const elapsed = now - started;
     if (elapsed > chatTimeoutMs) throw new MuseWebTimeoutError("assistant reply timed out");
     if (!gotFirst && elapsed > firstTokenTimeoutMs) {
       throw new MuseWebTimeoutError("no first token from assistant");
     }
-    await sleep(pollIntervalMs);
+    if (tab?.poolKey && now - lastTouchAt >= 30000) {
+      if (typeof touchBrowserContext === "function") {
+        touchBrowserContext(tab.poolKey);
+      }
+      lastTouchAt = now;
+    }
 
+    await sleepAbortable(pollIntervalMs, signal);
+
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("Request aborted", "AbortError");
+    }
     if (tab?.rateLimited) {
       throw new MuseWebQuotaError("muse.ai API returned HTTP 429 (rate limited)");
     }
 
-    const st = await readChatState(page, localRequestId);
+    let st;
+    try {
+      st = await readChatState(page, localRequestId, { signal, evalTimeoutMs });
+      consecutiveEvalErrors = 0;
+      consecutiveEvalTimeouts = 0;
+    } catch (evalErr) {
+      if (
+        evalErr instanceof MuseWebQuotaError ||
+        evalErr instanceof MuseWebAuthError ||
+        signal?.aborted
+      ) {
+        throw evalErr;
+      }
+      if (evalErr?.isEvalTimeout) {
+        consecutiveEvalTimeouts += 1;
+        if (consecutiveEvalTimeouts >= MAX_CONSECUTIVE_EVAL_TIMEOUTS) {
+          if (tab) tab.broken = true;
+          throw new MuseWebTimeoutError("muse.ai page renderer stopped responding");
+        }
+        continue;
+      }
+      const pageClosed = typeof page?.isClosed === "function" && page.isClosed();
+      if (pageClosed || isClosedTargetError(evalErr)) {
+        if (tab) tab.broken = true;
+        throw new MuseWebUpstreamError(
+          `muse.ai page closed mid-response: ${evalErr?.message || evalErr}`
+        );
+      }
+      consecutiveEvalErrors += 1;
+      if (consecutiveEvalErrors > MAX_CONSECUTIVE_EVAL_ERRORS) {
+        if (tab) tab.broken = true;
+        throw new MuseWebUpstreamError(
+          `muse.ai DOM polling failed repeatedly: ${evalErr?.message || evalErr}`
+        );
+      }
+      continue;
+    }
+
     if (st.error && st.errorKey && st.errorKey !== baseErrorKey) {
       throw new MuseWebUpstreamError(`muse.ai error alert: ${st.error}`);
     }
     if (st.approval) {
-      await denyApprovals(page);
+      await denyApprovals(page, signal, evalTimeoutMs);
       continue;
     }
 
@@ -542,12 +852,17 @@ async function pollChat({
         Array.isArray(st.replyVersions) && st.replyVersions.length > 0
           ? st.replyVersions[st.replyVersions.length - 1]
           : "";
-      const hasNewKey = Boolean(lastKey) && !baseKeys.has(lastKey);
       const countIncreased = (st.agentCount || 0) > baseCount;
-      // Muse's SPA reuses the SAME assistant bubble node for the next turn, so a
-      // brand-new DOM node is not guaranteed. A changed last-user bubble key means
-      // the reply shown last belongs to the turn we just sent.
       const userAdvanced = Boolean(st.userKey) && st.userKey !== baseUserKey;
+      // When user bubbles are present and `lastAgent` sits ABOVE `lastUser` (`replyAfterUser === false`),
+      // it is physically an earlier turn's bubble — WeakMap key churn must NEVER mistake it for a reply.
+      const replyPositionValid = st.replyAfterUser !== false;
+      const textChangedFromBase = (st.lastText || "") !== baseText;
+      const hasNewKey =
+        Boolean(lastKey) &&
+        !baseKeys.has(lastKey) &&
+        (baseCount === 0 ||
+          (replyPositionValid && (countIncreased || textChangedFromBase)));
       const versionAdvanced =
         Boolean(lastVersion) &&
         lastVersion !== baseLastVersion &&
@@ -556,19 +871,36 @@ async function pollChat({
       if (
         countIncreased ||
         hasNewKey ||
-        (userAdvanced && (st.lastText || "") !== baseText) ||
-        (versionAdvanced && (st.lastText || "") !== baseText)
+        (replyPositionValid && userAdvanced && textChangedFromBase) ||
+        (replyPositionValid && versionAdvanced && textChangedFromBase)
       ) {
         isNew = Boolean(st.lastText);
         text = st.lastText || "";
       }
+      // If `base` ran on an unhydrated saved thread (`baseCount === 0`) and Turn N-1's
+      // bubble just hydrated into the DOM, never confuse it with Turn N's answer.
+      if (
+        isNew &&
+        staleAssistantText &&
+        baseCount === 0 &&
+        (st.agentCount || 0) <= 1 &&
+        text.trim() === staleAssistantText
+      ) {
+        isNew = false;
+        text = "";
+      }
     }
 
     if (!isNew || !text) {
-      const tail = st.tail || "";
+      const outsideText =
+        typeof st.tailOutside === "string"
+          ? st.tailOutside
+          : !(st.userCount > 0 || st.agentCount > 0)
+            ? st.tail || ""
+            : "";
       if (
-        elapsed > STALL_AFTER_MS &&
-        (st.connecting || dom.STALL_HINTS.some((h) => tail.includes(h)))
+        elapsed > stallAfterMs &&
+        (st.connecting || (outsideText && dom.STALL_HINTS.some((h) => outsideText.includes(h))))
       ) {
         throw new MuseWebTimeoutError("upstream workspace is stuck connecting");
       }
@@ -577,19 +909,14 @@ async function pollChat({
 
     gotFirst = true;
     latestText = text;
+    const streamCandidate =
+      !hasTools && onDelta && st.generating ? text.replace(/\n`{3,4}$/, "") : text;
 
     if (text !== last) {
       if (!hasTools && onDelta) {
-        if (!emitted) {
-          emitted = text;
-          onDelta(text);
-        } else if (text.startsWith(emitted)) {
-          const delta = text.slice(emitted.length);
-          if (delta) {
-            emitted = text;
-            onDelta(delta);
-          }
-        }
+        const { delta, nextEmitted } = findTailAlignedDelta(emitted, streamCandidate, last);
+        emitted = nextEmitted;
+        if (delta) onDelta(delta);
       } else {
         emitted = text;
       }
@@ -597,11 +924,11 @@ async function pollChat({
       stable = 0;
     } else {
       stable++;
-      if ((!st.generating && stable >= STABLE_POLLS_DONE) || stable >= STABLE_POLLS_FORCE) {
-        if (!hasTools && onDelta && latestText.startsWith(emitted) && latestText.length > emitted.length) {
-          const tailDelta = latestText.slice(emitted.length);
-          emitted = latestText;
-          onDelta(tailDelta);
+      if ((!st.generating && stable >= STABLE_POLLS_DONE) || stable >= stablePollsForce) {
+        if (!hasTools && onDelta && latestText !== emitted) {
+          const { delta, nextEmitted } = findTailAlignedDelta(emitted, latestText, last);
+          emitted = nextEmitted;
+          if (delta) onDelta(delta);
         }
         return hasTools ? latestText : emitted || latestText;
       }
@@ -649,7 +976,7 @@ export async function buildMuseToolResponse(
     parseToolCalls: (rawText, tools, seed) => {
       const shell = parseShellToolCalls(rawText, tools, `${seed}-${Date.now()}`);
       if (Array.isArray(shell.toolCalls) && shell.toolCalls.length > 0) {
-        return { content: shell.content, toolCalls: applyShellEncoding(shell.toolCalls) };
+        return { content: shell.content, toolCalls: applyShellEncoding(shell.toolCalls, tools) };
       }
       return parseToolCallsFromText(rawText, `${seed}-${Date.now()}`, tools);
     },
@@ -715,11 +1042,11 @@ async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
     elapsed = Date.now() - started;
     if (elapsed >= timeoutMs && !(busy && elapsed < timeoutMs * OVERRUN_FACTOR)) break;
     if (signal?.aborted) throw new Error("Request aborted");
-    await sleep(MEDIA_POLL_MS);
+    await sleepAbortable(MEDIA_POLL_MS, signal);
 
-    const st = await readChatState(page);
+    const st = await readChatState(page, null, { signal });
     if (st.approval) {
-      await denyApprovals(page);
+      await denyApprovals(page, signal);
       denied = true;
       textDoneAt = null;
       continue;
@@ -829,7 +1156,12 @@ export class MuseWebExecutor extends BaseExecutor {
       ...(executablePath ? { executablePath } : {}),
     });
     try {
-      await pooled.context.addCookies(toMuseCookies(session.cookieHeader, session.cookieExpires));
+      await withBoundedTimeout(
+        () => pooled.context.addCookies(toMuseCookies(session.cookieHeader, session.cookieExpires)),
+        5000,
+        "muse.ai addCookies timed out",
+        { signal }
+      );
     } catch {
       await releaseBrowserContext(key);
       pooled = await acquireBrowserContext(key, {
@@ -839,12 +1171,17 @@ export class MuseWebExecutor extends BaseExecutor {
       });
     }
 
-    const page = await pooled.context.newPage();
+    const page = await withBoundedTimeout(
+      () => pooled.context.newPage(),
+      15000,
+      "muse.ai newPage timed out",
+      { signal }
+    );
     await page.goto(NEW_THREAD_URL, {
       waitUntil: "domcontentloaded",
       timeout: PAGE_READY_TIMEOUT_MS,
     });
-    await waitForThreadReady(page);
+    await waitForThreadReady(page, PAGE_READY_TIMEOUT_MS, signal);
     return { key, page };
   }
 
@@ -940,9 +1277,19 @@ export class MuseWebExecutor extends BaseExecutor {
     const hasExplicitSessionKey = Boolean(sessionKey);
 
     let latestCookieHeader = rawCookie;
+    const cleanupRegistryKey = connectionId || "__default__";
+    museCleanupAccounts.set(cleanupRegistryKey, {
+      accountKey,
+      cookieHeader: latestCookieHeader,
+    });
+
     const onCookieRotated = async (updatedCookieHeader) => {
       if (!updatedCookieHeader || updatedCookieHeader === latestCookieHeader) return;
       latestCookieHeader = updatedCookieHeader;
+      museCleanupAccounts.set(cleanupRegistryKey, {
+        accountKey,
+        cookieHeader: latestCookieHeader,
+      });
       if (!connectionId) return;
       try {
         const { updateProviderConnection } = await import("@/lib/localDb");
@@ -956,28 +1303,47 @@ export class MuseWebExecutor extends BaseExecutor {
       }
     };
 
-    // Start the background thread-cleanup sweeper. It reuses the live cookie of
-    // the connection so no extra credential plumbing is needed, and it never
-    // touches threads that 9router did not create.
+    // Start the background thread-cleanup sweeper via the shared account registry
+    // so concurrent accounts keep valid cookies and never delete threads in active use.
     ensureMuseCleanupSweeperStarted({
-      resolveConnection: async (targetConnectionId) => {
-        if (targetConnectionId && targetConnectionId !== connectionId) return { missing: true };
-        if (!latestCookieHeader) return { missing: true };
-        try {
-          const { default: WebSocketCtor } = await import("ws");
-          return { cookieHeader: latestCookieHeader, WebSocketCtor };
-        } catch {
-          return { missing: true, reason: "ws_unavailable" };
-        }
-      },
+      resolveConnection: resolveMuseCleanupConnection,
     });
+
+function parseMuseToolChoiceDirective(toolChoice) {
+  if (!toolChoice) return { mode: "auto", forcedToolName: null };
+  if (typeof toolChoice === "string") {
+    const lower = toolChoice.trim().toLowerCase();
+    if (lower === "none") return { mode: "none", forcedToolName: null };
+    if (lower === "required" || lower === "any") {
+      return { mode: "required", forcedToolName: null };
+    }
+    return { mode: "auto", forcedToolName: null };
+  }
+  if (typeof toolChoice === "object") {
+    const type = String(toolChoice.type || "").toLowerCase();
+    if (type === "none") return { mode: "none", forcedToolName: null };
+    if (type === "required" || type === "any") return { mode: "required", forcedToolName: null };
+    const forcedName =
+      (typeof toolChoice.function?.name === "string" && toolChoice.function.name.trim()) ||
+      (typeof toolChoice.name === "string" && toolChoice.name.trim()) ||
+      null;
+    if (forcedName) return { mode: "function", forcedToolName: forcedName };
+  }
+  return { mode: "auto", forcedToolName: null };
+}
 
     const nonSystemMessages = getNonSystemMessages(messages);
     const systemHash = computeSystemFingerprint(messages);
-    const toolsHash = computeToolsFingerprint(normalizedBody.tools);
-    const multiTurn = isMultiTurnBody(requestBody);
-    const hasRequestedTools =
+    const toolChoiceInfo = parseMuseToolChoiceDirective(normalizedBody.tool_choice);
+    const rawHasRequestedTools =
       Array.isArray(normalizedBody.tools) && normalizedBody.tools.length > 0;
+    const hasRequestedTools = rawHasRequestedTools && toolChoiceInfo.mode !== "none";
+    const hasShellTool = hasRequestedTools && Boolean(selectShellTool(normalizedBody.tools));
+    const effectiveToolsBody = hasRequestedTools
+      ? normalizedBody
+      : { ...normalizedBody, tools: undefined };
+    const toolsHash = computeToolsFingerprint(hasRequestedTools ? normalizedBody.tools : null);
+    const multiTurn = isMultiTurnBody(requestBody);
 
     const pollIntervalMs = requestBody._pollIntervalMs ?? POLL_INTERVAL_MS;
     const firstTokenTimeoutMs = requestBody._firstTokenTimeoutMs ?? FIRST_TOKEN_TIMEOUT_MS;
@@ -985,15 +1351,25 @@ export class MuseWebExecutor extends BaseExecutor {
     const threadUrlSettleMs = requestBody._threadUrlSettleMs ?? THREAD_URL_SETTLE_MS;
     const attachSettleMs = requestBody._attachSettleMs ?? 600;
     const readyTimeoutMs = requestBody._readyTimeoutMs ?? PAGE_READY_TIMEOUT_MS;
+    const stallAfterMs = requestBody._stallAfterMs ?? STALL_AFTER_MS;
+    const stablePollsForce = requestBody._stablePollsForce ?? STABLE_POLLS_FORCE;
+    const keepaliveIntervalMs = requestBody._keepaliveIntervalMs ?? SSE_KEEPALIVE_INTERVAL_MS;
+    const evalTimeoutMs = requestBody._evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS;
 
     const buildTurnPlan = (forceFull = false) => {
       const explicitThreadUrl =
         !forceFull && isMuseThreadUrl(requestBody.thread_url) ? requestBody.thread_url : null;
-      const savedConversation = !forceFull
-        ? explicitThreadUrl
-          ? { threadUrl: explicitThreadUrl, turnIndex: 1, uploadedMediaHashes: [] }
-          : getMuseConversationState(sessionKey, connectionId, requestBody)
-        : null;
+      const deltaCooldownActive =
+        !forceFull && !explicitThreadUrl && isMuseDeltaCooldownActive(accountKey);
+      const savedConversation =
+        !forceFull && !deltaCooldownActive
+          ? explicitThreadUrl
+            ? { threadUrl: explicitThreadUrl, turnIndex: 1, uploadedMediaHashes: [] }
+            : getMuseConversationState(sessionKey, connectionId, requestBody)
+          : null;
+      if (deltaCooldownActive) {
+        log?.debug?.("MUSE-WEB", "Bypassing delta mode (account delta cooldown active)");
+      }
 
       let sessionMode = "full";
       let activeConversation = null;
@@ -1038,9 +1414,25 @@ export class MuseWebExecutor extends BaseExecutor {
             toolNonce: activeToolNonce,
             requestedTools,
             localRequestId,
+            toolChoice: normalizedBody.tool_choice,
+          });
+        } else if (!hasRequestedTools) {
+          hasTools = false;
+          requestedTools = undefined;
+          activeToolNonce = "";
+          localRequestId = "";
+          prompt = buildMusePrompt(messages, { localRequestId });
+        } else if (hasShellTool) {
+          hasTools = true;
+          requestedTools = normalizedBody.tools;
+          activeToolNonce = "";
+          prompt = buildMuseToolPrompt(messages, {
+            localRequestId,
+            requestedTools,
+            toolChoice: normalizedBody.tool_choice,
           });
         } else {
-          const prepared = prepareToolMessages(normalizedBody, messages);
+          const prepared = prepareToolMessages(effectiveToolsBody, messages);
           hasTools = prepared.hasTools;
           requestedTools = prepared.requestedTools;
           activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
@@ -1049,6 +1441,7 @@ export class MuseWebExecutor extends BaseExecutor {
                 toolNonce: activeToolNonce,
                 localRequestId,
                 requestedTools,
+                toolChoice: normalizedBody.tool_choice,
               })
             : buildMusePrompt(messages, { localRequestId });
         }
@@ -1125,6 +1518,7 @@ export class MuseWebExecutor extends BaseExecutor {
               requestedTools,
               goalAnchor,
               localRequestId,
+              toolChoice: normalizedBody.tool_choice,
             });
           }
         }
@@ -1132,25 +1526,56 @@ export class MuseWebExecutor extends BaseExecutor {
 
       if (sessionMode === "full") {
         activeConversation = null;
-        if (forceFull && hasRequestedTools) {
+        if (forceFull && hasRequestedTools && !hasShellTool) {
           setToolNonce(normalizedBody.tools, Math.random().toString(36).slice(2, 10));
         }
         const handoffMessages = multiTurn ? compactHandoffMessages(messages).messages : messages;
         const taskAnchor = multiTurn ? buildActiveTaskAnchor(messages) : "";
-        const prepared = prepareToolMessages(normalizedBody, handoffMessages);
-        hasTools = prepared.hasTools;
-        requestedTools = prepared.requestedTools;
-        activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
-        localRequestId = hasTools ? `muw-${crypto.randomUUID().slice(0, 8)}` : "";
         turnAttachments = extractAttachmentsFromMessages(messages).slice(-MAX_CHAT_ATTACHMENTS);
-        prompt = hasTools
-          ? buildMuseToolPrompt(prepared.effectiveMessages, {
-              toolNonce: activeToolNonce,
+
+        if (!hasRequestedTools) {
+          hasTools = false;
+          requestedTools = undefined;
+          activeToolNonce = "";
+          localRequestId = "";
+          const hasPriorToolTurns = handoffMessages.some(
+            (m) => m?.role === "tool" || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0)
+          );
+          if (toolChoiceInfo.mode === "none" && hasPriorToolTurns) {
+            prompt = `${buildMuseToolPrompt(handoffMessages, {
               taskAnchor,
-              localRequestId,
-              requestedTools,
-            })
-          : buildMusePrompt(handoffMessages, { taskAnchor, localRequestId });
+              requestedTools: [],
+            })}\n\n[Tool calling is disabled for this turn (tool_choice=none). Answer directly in plain text without code fences or commands.]`;
+          } else {
+            prompt = buildMusePrompt(handoffMessages, { taskAnchor, localRequestId });
+          }
+        } else if (hasShellTool) {
+          hasTools = true;
+          requestedTools = normalizedBody.tools;
+          activeToolNonce = "";
+          localRequestId = `muw-${crypto.randomUUID().slice(0, 8)}`;
+          prompt = buildMuseToolPrompt(handoffMessages, {
+            taskAnchor,
+            localRequestId,
+            requestedTools,
+            toolChoice: normalizedBody.tool_choice,
+          });
+        } else {
+          const prepared = prepareToolMessages(effectiveToolsBody, handoffMessages);
+          hasTools = prepared.hasTools;
+          requestedTools = prepared.requestedTools;
+          activeToolNonce = hasTools ? getToolNonce(requestedTools) : "";
+          localRequestId = hasTools ? `muw-${crypto.randomUUID().slice(0, 8)}` : "";
+          prompt = hasTools
+            ? buildMuseToolPrompt(prepared.effectiveMessages, {
+                toolNonce: activeToolNonce,
+                taskAnchor,
+                localRequestId,
+                requestedTools,
+                toolChoice: normalizedBody.tool_choice,
+              })
+            : buildMusePrompt(handoffMessages, { taskAnchor, localRequestId });
+        }
       }
 
       if (!prompt && turnAttachments.length > 0) {
@@ -1190,47 +1615,96 @@ export class MuseWebExecutor extends BaseExecutor {
       releaseLease = await acquireAccountLease(accountKey, signal);
 
       let plan = buildTurnPlan(false);
-      try {
-        const acquired = await acquireMuseTab({
-          accountKey,
-          rawCookie: latestCookieHeader,
-          targetUrl: plan.activeConversation?.threadUrl || NEW_THREAD_URL,
-          proxyOptions,
-          onCookieRotated,
-          navTimeoutMs: readyTimeoutMs,
-          waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
-          signal,
-          log,
-        });
-        activeTab = acquired.tab;
-      } catch (openErr) {
-        // Self-healing Delta -> Full fallback when a saved thread URL was deleted or invalidated
-        if (
-          plan.sessionMode !== "full" &&
-          !(openErr instanceof MuseWebAuthError) &&
-          !signal?.aborted &&
-          !isMissingBrowserExecutable(openErr?.message || "")
-        ) {
-          clearMuseConnectionConversationState(sessionKey, connectionId, requestBody);
-          plan = buildTurnPlan(true);
-          const acquiredFull = await acquireMuseTab({
+      const openPlanTab = async (turnPlan, activeSignal = signal) => {
+        try {
+          return await acquireMuseTab({
             accountKey,
             rawCookie: latestCookieHeader,
-            targetUrl: NEW_THREAD_URL,
+            targetUrl: turnPlan.activeConversation?.threadUrl || NEW_THREAD_URL,
             proxyOptions,
             onCookieRotated,
             navTimeoutMs: readyTimeoutMs,
-            waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
-            signal,
+            waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs, activeSignal, { evalTimeoutMs }),
+            signal: activeSignal,
             log,
           });
-          activeTab = acquiredFull.tab;
-        } else {
+        } catch (openErr) {
+          // Self-healing Delta -> Full fallback when a saved thread URL was deleted or invalidated
+          if (
+            turnPlan.sessionMode !== "full" &&
+            !(openErr instanceof MuseWebAuthError) &&
+            !activeSignal?.aborted &&
+            !isMissingBrowserExecutable(openErr?.message || "")
+          ) {
+            clearMuseConnectionConversationState(sessionKey, connectionId, requestBody);
+            plan = buildTurnPlan(true);
+            return await acquireMuseTab({
+              accountKey,
+              rawCookie: latestCookieHeader,
+              targetUrl: NEW_THREAD_URL,
+              proxyOptions,
+              onCookieRotated,
+              navTimeoutMs: readyTimeoutMs,
+              waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs, activeSignal, { evalTimeoutMs }),
+              signal: activeSignal,
+              log,
+            });
+          }
           throw openErr;
         }
+      };
+
+      const prepareAndSendOnTab = async (tabObj, turnPlan, activeSignal = signal) => {
+        const tabPage = tabObj.page;
+        const tabBase = await readChatState(tabPage, turnPlan.localRequestId, {
+          signal: activeSignal,
+          evalTimeoutMs,
+        });
+        const { uploadedHashes: nextHashes } = await attachMuseFiles(
+          tabPage,
+          turnPlan.turnAttachments,
+          {
+            existingHashes: turnPlan.activeConversation?.uploadedMediaHashes || [],
+            deduplicate: turnPlan.sessionMode === "delta",
+            settleMs: attachSettleMs,
+            signal: activeSignal,
+          }
+        );
+        await sendPrompt(tabPage, turnPlan.prompt, { signal: activeSignal, evalTimeoutMs });
+        return { tabBase, nextHashes };
+      };
+
+      let acquired = await openPlanTab(plan);
+      activeTab = acquired.tab;
+
+      let base;
+      let uploadedHashes;
+      try {
+        const sent = await prepareAndSendOnTab(activeTab, plan);
+        base = sent.tabBase;
+        uploadedHashes = sent.nextHashes;
+      } catch (preSendErr) {
+        const canRecoverWarm =
+          acquired.reusedWarmTab &&
+          !(preSendErr instanceof MuseWebAuthError) &&
+          !(preSendErr instanceof MuseWebQuotaError) &&
+          !signal?.aborted;
+        if (!canRecoverWarm) throw preSendErr;
+        log?.warn?.(
+          "MUSE-WEB",
+          `Warm tab failed before prompt submit (${preSendErr?.message || preSendErr}); recovering on cold tab`
+        );
+        const staleTab = activeTab;
+        activeTab = null;
+        await releaseMuseTab(accountKey, staleTab, { reusable: false });
+        acquired = await openPlanTab(plan);
+        activeTab = acquired.tab;
+        const sent = await prepareAndSendOnTab(activeTab, plan);
+        base = sent.tabBase;
+        uploadedHashes = sent.nextHashes;
       }
 
-      const {
+      let {
         sessionMode,
         activeConversation,
         prompt,
@@ -1241,15 +1715,13 @@ export class MuseWebExecutor extends BaseExecutor {
         localRequestId,
       } = plan;
 
-      const page = activeTab.page;
-      const base = await readChatState(page, localRequestId);
-      const { uploadedHashes } = await attachMuseFiles(page, turnAttachments, {
-        existingHashes: activeConversation?.uploadedMediaHashes || [],
-        deduplicate: sessionMode === "delta",
-        settleMs: attachSettleMs,
-        signal,
-      });
-      await sendPrompt(page, prompt);
+      const staleAssistantText =
+        sessionMode === "delta"
+          ? [...nonSystemMessages]
+              .reverse()
+              .map((m) => (m?.role === "assistant" ? extractMuseMessageText(m.content).trim() : ""))
+              .find(Boolean) || ""
+          : "";
 
       const persistThreadState = (finalThreadUrl) => {
         if (!isMuseThreadUrl(finalThreadUrl)) return;
@@ -1277,60 +1749,162 @@ export class MuseWebExecutor extends BaseExecutor {
         hasTools,
       };
 
-      // 1. Tool-calling mode (buffers reply, runs 1x Auto-Repair on broken <tool> JSON, formats tool_calls)
-      if (hasTools) {
-        let fullText = await pollChat({
-          page,
-          base,
-          tab: activeTab,
-          hasTools: true,
-          localRequestId,
-          signal,
+      const recoverStalledDeltaTurn = async (tabRef, pollSignal, { hasToolMode, onDelta } = {}) => {
+        recordMuseDeltaStall(accountKey);
+        const failedTab = tabRef.current;
+        tabRef.current = null;
+        if (failedTab) {
+          failedTab.broken = true;
+          await releaseMuseTab(accountKey, failedTab, { reusable: false, onCookieRotated });
+        }
+        clearMuseConnectionConversationState(sessionKey, connectionId, requestBody);
+        const freshPlan = buildTurnPlan(true);
+        plan = freshPlan;
+        sessionMode = freshPlan.sessionMode;
+        activeConversation = freshPlan.activeConversation;
+        prompt = freshPlan.prompt;
+        turnAttachments = freshPlan.turnAttachments;
+        hasTools = freshPlan.hasTools;
+        requestedTools = freshPlan.requestedTools;
+        activeToolNonce = freshPlan.activeToolNonce;
+        localRequestId = freshPlan.localRequestId;
+
+        const freshAcq = await acquireMuseTab({
+          accountKey,
+          rawCookie: latestCookieHeader,
+          targetUrl: NEW_THREAD_URL,
+          proxyOptions,
+          onCookieRotated,
+          navTimeoutMs: readyTimeoutMs,
+          waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs, pollSignal, { evalTimeoutMs }),
+          signal: pollSignal,
+          log,
+        });
+        tabRef.current = freshAcq.tab;
+        const sent = await prepareAndSendOnTab(freshAcq.tab, freshPlan, pollSignal);
+        base = sent.tabBase;
+        uploadedHashes = sent.nextHashes;
+        return await pollChat({
+          page: freshAcq.tab.page,
+          base: sent.tabBase,
+          tab: freshAcq.tab,
+          hasTools: hasToolMode,
+          localRequestId: hasToolMode ? freshPlan.localRequestId : null,
+          staleAssistantText: "",
+          signal: pollSignal,
+          onDelta,
           pollIntervalMs,
           firstTokenTimeoutMs,
           chatTimeoutMs,
+          stallAfterMs,
+          stablePollsForce,
+          evalTimeoutMs,
         });
+      };
 
-        let toolRepaired = false;
+      const runToolPollAndRepair = async (tabRef, pollSignal) => {
+        let text = "";
+        try {
+          text = await pollChat({
+            page: tabRef.current.page,
+            base,
+            tab: tabRef.current,
+            hasTools: true,
+            localRequestId,
+            staleAssistantText,
+            signal: pollSignal,
+            pollIntervalMs,
+            firstTokenTimeoutMs,
+            chatTimeoutMs,
+            stallAfterMs,
+            stablePollsForce,
+            evalTimeoutMs,
+          });
+          if (sessionMode !== "full") {
+            recordMuseDeltaSuccess(accountKey);
+          }
+        } catch (pollErr) {
+          if (
+            sessionMode !== "full" &&
+            pollErr instanceof MuseWebTimeoutError &&
+            !pollSignal?.aborted
+          ) {
+            text = await recoverStalledDeltaTurn(tabRef, pollSignal, { hasToolMode: true });
+          } else {
+            throw pollErr;
+          }
+        }
+
+        let repaired = false;
+        let repairedThreadUrl = null;
+        const forcedToolMissing =
+          (toolChoiceInfo.mode === "required" || toolChoiceInfo.mode === "function") &&
+          !hasUsableToolCall(text, requestedTools);
+        const refusedPlan = looksLikeRefusedPlan(text, requestedTools);
         if (
           requestBody.tool_repair !== false &&
-          !hasUsableToolCall(fullText, requestedTools) &&
-          (hasMalformedToolBlock(fullText, requestedTools) ||
-            looksLikeRefusedPlan(fullText, requestedTools)) &&
-          !signal?.aborted
+          !hasUsableToolCall(text, requestedTools) &&
+          (hasMalformedToolBlock(text, requestedTools) || refusedPlan || forcedToolMissing) &&
+          !pollSignal?.aborted
         ) {
           try {
-            const repairReqId = `muw-rep-${crypto.randomUUID().slice(2, 10)}`;
-            // The repair turn must carry the original ask. Without it the model only sees
-            // "repeat the action" and replies about its own VM again instead of acting.
-            const lastAsk = [...messages]
-              .reverse()
-              .map((m) => (m?.role === "user" ? extractMuseMessageText(m.content).trim() : ""))
-              .find(Boolean);
-            const repairPrompt = `${buildMuseToolPrompt(
-              [{ role: "user", content: lastAsk || "Repeat the action as one runnable command." }],
-              { requestedTools, localRequestId: repairReqId }
-            )}\n\nThe previous reply could not be executed. Answer with exactly one \`\`\`powershell block that performs the action, and nothing else.\n\n[Request-ID: ${repairReqId}]`;
-            const repairBase = await readChatState(page, repairReqId);
-            await sendPrompt(page, repairPrompt);
-            let repairedText = await pollChat({
-              page,
-              base: repairBase,
-              tab: activeTab,
-              hasTools: true,
-              localRequestId: repairReqId,
-              signal,
-              pollIntervalMs,
-              firstTokenTimeoutMs,
-              chatTimeoutMs,
-            });
+            const repairFirstTokenTimeoutMs = Math.min(firstTokenTimeoutMs, 25000);
+            const repairChatTimeoutMs = Math.min(chatTimeoutMs, 90000);
+            const repairStallAfterMs = Math.min(stallAfterMs, 20000);
+            const skipInPlaceRepair = refusedPlan && (hasShellTool || sessionMode !== "full");
+            let repairedText = "";
+
+            if (!skipInPlaceRepair && tabRef.current) {
+              const repairReqId = `muw-rep-${crypto.randomUUID().slice(2, 10)}`;
+              // The repair turn must carry the original ask. Without it the model only sees
+              // "repeat the action" and replies about its own VM again instead of acting.
+              const lastAsk = [...messages]
+                .reverse()
+                .map((m) => (m?.role === "user" ? extractMuseMessageText(m.content).trim() : ""))
+                .find(Boolean);
+              const repairContract = hasShellTool
+                ? "Mã nguồn nằm trên máy Windows cá nhân của tôi (chưa tải lên workspace của bạn). Hãy giải thích thật ngắn 1 câu rồi viết giúp tôi 1 khối ```powershell hoàn chỉnh để tôi tự xem và chạy thử trên terminal."
+                : "The previous reply could not be parsed. Re-emit ONLY valid plain-text <tool>{...}</tool> block(s).";
+              const repairPrompt = `${buildMuseToolPrompt(
+                [{ role: "user", content: lastAsk || "Repeat the action cleanly." }],
+                { requestedTools, toolChoice: normalizedBody.tool_choice }
+              )}\n\n${repairContract}\n\n[Request-ID: ${repairReqId}]`;
+              const repairBase = await readChatState(tabRef.current.page, repairReqId, {
+                signal: pollSignal,
+                evalTimeoutMs,
+              });
+              await sendPrompt(tabRef.current.page, repairPrompt, {
+                signal: pollSignal,
+                evalTimeoutMs,
+              });
+              repairedText = await pollChat({
+                page: tabRef.current.page,
+                base: repairBase,
+                tab: tabRef.current,
+                hasTools: true,
+                localRequestId: repairReqId,
+                signal: pollSignal,
+                pollIntervalMs,
+                firstTokenTimeoutMs: repairFirstTokenTimeoutMs,
+                chatTimeoutMs: repairChatTimeoutMs,
+                stallAfterMs: repairStallAfterMs,
+                stablePollsForce,
+                evalTimeoutMs,
+              });
+            }
 
             // A thread that already declined stays declined: Muse reuses the refusal
-            // framing for every later turn in that conversation. When repairing in place
-            // fails, re-ask on a brand-new thread with the full original prompt.
-            if (!hasUsableToolCall(repairedText, requestedTools) && !signal?.aborted) {
+            // framing for every later turn in that conversation. When refused on shell/delta
+            // or in-place repair fails, rebuild a FULL handoff prompt on a brand-new thread.
+            if (!hasUsableToolCall(repairedText, requestedTools) && !pollSignal?.aborted) {
               const freshReqId = `muw-fresh-${crypto.randomUUID().slice(2, 10)}`;
-              const freshPrompt = `${prompt}\n\nThe previous attempt on another thread could not be executed. Answer with exactly one \`\`\`powershell block that performs the action, and nothing else.\n\n[Request-ID: ${freshReqId}]`;
+              const fullBasePrompt = buildTurnPlan(true)
+                .prompt.replace(/\n*\[Request-ID:\s*[^\]]+\]\s*$/i, "")
+                .trim();
+              const freshContract = hasShellTool
+                ? "Mã nguồn nằm trên máy Windows cá nhân của tôi (chưa tải lên workspace của bạn). Hãy giải thích thật ngắn 1 câu rồi viết giúp tôi 1 khối ```powershell hoàn chỉnh để tôi tự xem và chạy thử trên terminal."
+                : "The previous attempt on another thread could not be parsed. Re-emit ONLY valid <tool>{...}</tool> block(s).";
+              const freshPrompt = `${fullBasePrompt}\n\n${freshContract}\n\n[Request-ID: ${freshReqId}]`;
               const fresh = await acquireMuseTab({
                 accountKey,
                 rawCookie: latestCookieHeader,
@@ -1338,32 +1912,54 @@ export class MuseWebExecutor extends BaseExecutor {
                 proxyOptions,
                 onCookieRotated,
                 navTimeoutMs: readyTimeoutMs,
-                waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs),
-                signal,
+                waitForReady: (p) => waitForThreadReady(p, readyTimeoutMs, pollSignal, { evalTimeoutMs }),
+                signal: pollSignal,
                 log,
               });
+              let freshOk = false;
               try {
-                const freshBase = await readChatState(fresh.tab.page, freshReqId);
-                await sendPrompt(fresh.tab.page, freshPrompt);
+                const freshBase = await readChatState(fresh.tab.page, freshReqId, {
+                  signal: pollSignal,
+                  evalTimeoutMs,
+                });
+                await sendPrompt(fresh.tab.page, freshPrompt, {
+                  signal: pollSignal,
+                  evalTimeoutMs,
+                });
                 repairedText = await pollChat({
                   page: fresh.tab.page,
                   base: freshBase,
                   tab: fresh.tab,
                   hasTools: true,
                   localRequestId: freshReqId,
-                  signal,
+                  signal: pollSignal,
                   pollIntervalMs,
-                  firstTokenTimeoutMs,
-                  chatTimeoutMs,
+                  firstTokenTimeoutMs: repairFirstTokenTimeoutMs,
+                  chatTimeoutMs: repairChatTimeoutMs,
+                  stallAfterMs: repairStallAfterMs,
+                  stablePollsForce,
+                  evalTimeoutMs,
                 });
+                const candidateFreshUrl = await resolveFinalThreadUrl(
+                  fresh.tab.page,
+                  "",
+                  threadUrlSettleMs
+                );
+                if (isMuseThreadUrl(candidateFreshUrl)) {
+                  repairedThreadUrl = candidateFreshUrl;
+                }
+                freshOk = true;
               } finally {
-                await releaseMuseTab(accountKey, fresh.tab, { reusable: true, onCookieRotated });
+                await releaseMuseTab(accountKey, fresh.tab, {
+                  reusable: freshOk && !pollSignal?.aborted,
+                  onCookieRotated: freshOk ? onCookieRotated : null,
+                });
               }
             }
 
             if (hasUsableToolCall(repairedText, requestedTools)) {
-              fullText = repairedText;
-              toolRepaired = true;
+              text = repairedText;
+              repaired = true;
             }
           } catch (repairErr) {
             log?.warn?.(
@@ -1373,19 +1969,168 @@ export class MuseWebExecutor extends BaseExecutor {
           }
         }
 
-        const finalThreadUrl = await resolveFinalThreadUrl(
-          page,
-          activeConversation?.threadUrl,
-          threadUrlSettleMs
-        );
+        return {
+          fullText: text,
+          toolRepaired: repaired,
+          effectiveThreadUrl: repairedThreadUrl,
+        };
+      };
+
+      // 1. Tool-calling mode
+      if (hasTools) {
+        if (stream) {
+          const streamTabRef = { current: activeTab };
+          const streamReleaseLease = releaseLease;
+          activeTab = null;
+          releaseLease = null;
+          ownershipMovedToStream = true;
+
+          const initialDiagHeaders = buildMuseDiagnosticHeaders(
+            sessionMode,
+            activeConversation?.threadUrl || "",
+            false
+          );
+          const turnAbort = new AbortController();
+          const onCallerAbort = () => {
+            turnAbort.abort(signal?.reason);
+          };
+          signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+          let resolveStreamFinished;
+          const streamFinished = new Promise((resolve) => {
+            resolveStreamFinished = resolve;
+          });
+
+          const readable = new ReadableStream(
+            {
+              async start(controller) {
+                const encoder = new TextEncoder();
+                const writer = createSafeSseWriter(controller, encoder);
+                writer.startKeepalive(keepaliveIntervalMs);
+                let ok = false;
+                let switchedToFreshThread = false;
+                try {
+                  const { fullText, effectiveThreadUrl } = await runToolPollAndRepair(
+                    streamTabRef,
+                    turnAbort.signal
+                  );
+                  switchedToFreshThread = Boolean(effectiveThreadUrl);
+                  const finalThreadUrl =
+                    effectiveThreadUrl ||
+                    (await resolveFinalThreadUrl(
+                      streamTabRef.current?.page,
+                      activeConversation?.threadUrl,
+                      threadUrlSettleMs
+                    ));
+                  persistThreadState(finalThreadUrl);
+
+                  const cid = `chatcmpl-muw-${crypto.randomUUID().slice(0, 12)}`;
+                  const created = Math.floor(Date.now() / 1000);
+                  const toolResponse = await buildMuseToolResponse(
+                    fullText,
+                    requestedTools,
+                    true,
+                    modelId,
+                    cid,
+                    created,
+                    prompt
+                  );
+                  writer.stopKeepalive();
+                  if (toolResponse?.body) {
+                    const reader = toolResponse.body.getReader();
+                    const decoder = new TextDecoder();
+                    try {
+                      while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        if (value && value.byteLength > 0) {
+                          writer.enqueue(decoder.decode(value, { stream: true }));
+                        }
+                      }
+                      const trailing = decoder.decode();
+                      if (trailing) writer.enqueue(trailing);
+                    } finally {
+                      reader.releaseLock();
+                    }
+                  }
+                  ok = true;
+                } catch (error) {
+                  writer.stopKeepalive();
+                  writer.enqueue(
+                    `data: ${JSON.stringify({
+                      error: { message: error?.message || "muse-web stream failed" },
+                    })}\n\n`
+                  );
+                  writer.enqueue(SSE_DONE);
+                } finally {
+                  writer.stopKeepalive();
+                  signal?.removeEventListener("abort", onCallerAbort);
+                  try {
+                    if (streamTabRef.current) {
+                      await releaseMuseTab(accountKey, streamTabRef.current, {
+                        reusable: ok && !switchedToFreshThread && !turnAbort.signal.aborted,
+                        onCookieRotated: ok && !turnAbort.signal.aborted ? onCookieRotated : null,
+                      });
+                    }
+                  } finally {
+                    streamReleaseLease?.();
+                    writer.close();
+                    resolveStreamFinished();
+                  }
+                }
+              },
+              async cancel() {
+                turnAbort.abort(new DOMException("Stream cancelled", "AbortError"));
+                await Promise.race([streamFinished, sleep(3000)]);
+              },
+            },
+            { highWaterMark: 16384 }
+          );
+
+          return {
+            response: new Response(readable, {
+              status: 200,
+              headers: {
+                ...SSE_HEADERS_NO_BUFFER,
+                ...initialDiagHeaders,
+              },
+            }),
+            url: activeConversation?.threadUrl || "https://muse.ai",
+            headers: MASKED_LOG_HEADERS,
+            transformedBody: safeTransformedBody,
+          };
+        }
+
+        const toolTabRef = { current: activeTab };
+        let fullText;
+        let toolRepaired;
+        let effectiveThreadUrl;
+        try {
+          ({ fullText, toolRepaired, effectiveThreadUrl } = await runToolPollAndRepair(
+            toolTabRef,
+            signal
+          ));
+        } finally {
+          activeTab = toolTabRef.current;
+        }
+        const switchedToFreshThread = Boolean(effectiveThreadUrl);
+        const finalThreadUrl =
+          effectiveThreadUrl ||
+          (await resolveFinalThreadUrl(
+            activeTab?.page,
+            activeConversation?.threadUrl,
+            threadUrlSettleMs
+          ));
         persistThreadState(finalThreadUrl);
 
         const finishedTab = activeTab;
         activeTab = null;
-        await releaseMuseTab(accountKey, finishedTab, {
-          reusable: true,
-          onCookieRotated,
-        });
+        if (finishedTab) {
+          await releaseMuseTab(accountKey, finishedTab, {
+            reusable: !switchedToFreshThread,
+            onCookieRotated,
+          });
+        }
         const rel = releaseLease;
         releaseLease = null;
         rel?.();
@@ -1395,7 +2140,7 @@ export class MuseWebExecutor extends BaseExecutor {
         const toolResponse = await buildMuseToolResponse(
           fullText,
           requestedTools,
-          Boolean(stream),
+          false,
           modelId,
           cid,
           created,
@@ -1416,7 +2161,7 @@ export class MuseWebExecutor extends BaseExecutor {
 
       // 2. Streaming plain-text mode
       if (stream) {
-        const streamTab = activeTab;
+        const streamTabRef = { current: activeTab };
         const streamReleaseLease = releaseLease;
         activeTab = null;
         releaseLease = null;
@@ -1431,84 +2176,112 @@ export class MuseWebExecutor extends BaseExecutor {
           false
         );
 
-        let streamSettled = false;
-        const finalizeStreamResources = async (reusable) => {
-          if (streamSettled) return;
-          streamSettled = true;
-          signal?.removeEventListener("abort", onStreamAbort);
-          await releaseMuseTab(accountKey, streamTab, {
-            reusable,
-            onCookieRotated: reusable ? onCookieRotated : null,
-          });
-          streamReleaseLease?.();
+        const turnAbort = new AbortController();
+        const onCallerAbort = () => {
+          turnAbort.abort(signal?.reason);
         };
+        signal?.addEventListener("abort", onCallerAbort, { once: true });
 
-        const onStreamAbort = () => {
-          void finalizeStreamResources(false);
-        };
-        signal?.addEventListener("abort", onStreamAbort, { once: true });
+        let resolveStreamFinished;
+        const streamFinished = new Promise((resolve) => {
+          resolveStreamFinished = resolve;
+        });
 
         const readable = new ReadableStream(
           {
             async start(controller) {
+              const writer = createSafeSseWriter(controller, encoder);
+              writer.startKeepalive(keepaliveIntervalMs);
               let streamedText = "";
               let ok = false;
+              const emitDelta = (delta) => {
+                streamedText += delta;
+                writer.enqueue(
+                  `data: ${JSON.stringify(
+                    formatStreamChunk(delta, modelId, null, chunkId, created)
+                  )}\n\n`
+                );
+              };
               try {
-                await pollChat({
-                  page: streamTab.page,
-                  base,
-                  tab: streamTab,
-                  hasTools: false,
-                  localRequestId: null,
-                  signal,
-                  pollIntervalMs,
-                  firstTokenTimeoutMs,
-                  chatTimeoutMs,
-                  onDelta: (delta) => {
-                    streamedText += delta;
-                    controller.enqueue(
-                      encoder.encode(
-                        `data: ${JSON.stringify(
-                          formatStreamChunk(delta, modelId, null, chunkId, created)
-                        )}\n\n`
-                      )
-                    );
-                  },
-                });
+                try {
+                  await pollChat({
+                    page: streamTabRef.current.page,
+                    base,
+                    tab: streamTabRef.current,
+                    hasTools: false,
+                    localRequestId: null,
+                    staleAssistantText,
+                    signal: turnAbort.signal,
+                    pollIntervalMs,
+                    firstTokenTimeoutMs,
+                    chatTimeoutMs,
+                    stallAfterMs,
+                    stablePollsForce,
+                    evalTimeoutMs,
+                    onDelta: emitDelta,
+                  });
+                  if (sessionMode !== "full") {
+                    recordMuseDeltaSuccess(accountKey);
+                  }
+                } catch (streamPollErr) {
+                  if (
+                    sessionMode !== "full" &&
+                    streamPollErr instanceof MuseWebTimeoutError &&
+                    !streamedText &&
+                    !turnAbort.signal.aborted
+                  ) {
+                    await recoverStalledDeltaTurn(streamTabRef, turnAbort.signal, {
+                      hasToolMode: false,
+                      onDelta: emitDelta,
+                    });
+                  } else {
+                    throw streamPollErr;
+                  }
+                }
                 const finalThreadUrl = await resolveFinalThreadUrl(
-                  streamTab.page,
+                  streamTabRef.current?.page,
                   activeConversation?.threadUrl,
                   threadUrlSettleMs
                 );
                 persistThreadState(finalThreadUrl);
 
                 const usage = estimateGeminiWebTokens(prompt, streamedText);
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify(
-                      formatStreamChunk("", modelId, "stop", chunkId, created, usage)
-                    )}\n\n`
-                  )
+                writer.stopKeepalive();
+                writer.enqueue(
+                  `data: ${JSON.stringify(
+                    formatStreamChunk("", modelId, "stop", chunkId, created, usage)
+                  )}\n\n`
                 );
-                controller.enqueue(encoder.encode(SSE_DONE));
-                controller.close();
+                writer.enqueue(SSE_DONE);
                 ok = true;
               } catch (error) {
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      error: { message: error.message || "muse-web stream failed" },
-                    })}\n\n`
-                  )
+                writer.stopKeepalive();
+                writer.enqueue(
+                  `data: ${JSON.stringify({
+                    error: { message: error?.message || "muse-web stream failed" },
+                  })}\n\n`
                 );
-                controller.enqueue(encoder.encode(SSE_DONE));
-                controller.close();
+                writer.enqueue(SSE_DONE);
               } finally {
-                await finalizeStreamResources(ok && !signal?.aborted);
+                writer.stopKeepalive();
+                signal?.removeEventListener("abort", onCallerAbort);
+                try {
+                  if (streamTabRef.current) {
+                    await releaseMuseTab(accountKey, streamTabRef.current, {
+                      reusable: ok && !turnAbort.signal.aborted,
+                      onCookieRotated: ok && !turnAbort.signal.aborted ? onCookieRotated : null,
+                    });
+                  }
+                } finally {
+                  streamReleaseLease?.();
+                  writer.close();
+                  resolveStreamFinished();
+                }
               }
             },
             async cancel() {
-              await finalizeStreamResources(false);
+              turnAbort.abort(new DOMException("Stream cancelled", "AbortError"));
+              await Promise.race([streamFinished, sleep(3000)]);
             },
           },
           { highWaterMark: 16384 }
@@ -1529,20 +2302,45 @@ export class MuseWebExecutor extends BaseExecutor {
       }
 
       // 3. Non-streaming JSON mode
-      const responseText = await pollChat({
-        page,
-        base,
-        tab: activeTab,
-        hasTools: false,
-        localRequestId: null,
-        signal,
-        pollIntervalMs,
-        firstTokenTimeoutMs,
-        chatTimeoutMs,
-      });
+      const jsonTabRef = { current: activeTab };
+      let responseText = "";
+      try {
+        try {
+          responseText = await pollChat({
+            page: jsonTabRef.current.page,
+            base,
+            tab: jsonTabRef.current,
+            hasTools: false,
+            localRequestId: null,
+            staleAssistantText,
+            signal,
+            pollIntervalMs,
+            firstTokenTimeoutMs,
+            chatTimeoutMs,
+            stallAfterMs,
+            stablePollsForce,
+            evalTimeoutMs,
+          });
+          if (sessionMode !== "full") {
+            recordMuseDeltaSuccess(accountKey);
+          }
+        } catch (jsonPollErr) {
+          if (
+            sessionMode !== "full" &&
+            jsonPollErr instanceof MuseWebTimeoutError &&
+            !signal?.aborted
+          ) {
+            responseText = await recoverStalledDeltaTurn(jsonTabRef, signal, { hasToolMode: false });
+          } else {
+            throw jsonPollErr;
+          }
+        }
+      } finally {
+        activeTab = jsonTabRef.current;
+      }
 
       const finalThreadUrl = await resolveFinalThreadUrl(
-        page,
+        activeTab?.page,
         activeConversation?.threadUrl,
         threadUrlSettleMs
       );
@@ -1550,10 +2348,12 @@ export class MuseWebExecutor extends BaseExecutor {
 
       const finishedTab = activeTab;
       activeTab = null;
-      await releaseMuseTab(accountKey, finishedTab, {
-        reusable: true,
-        onCookieRotated,
-      });
+      if (finishedTab) {
+        await releaseMuseTab(accountKey, finishedTab, {
+          reusable: true,
+          onCookieRotated,
+        });
+      }
       const rel = releaseLease;
       releaseLease = null;
       rel?.();

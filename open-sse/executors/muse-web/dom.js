@@ -70,6 +70,18 @@ export function readChatStateScript(localRequestId = null) {
     if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
     return true;
   };
+  const visibleDeep = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return false;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
 
   if (!window.__9rMuseNodeIds) {
     window.__9rMuseNodeIds = new WeakMap();
@@ -129,9 +141,19 @@ export function readChatStateScript(localRequestId = null) {
     if (tag === 'pre') {
       const codeEl = node.querySelector('code') || node;
       const lang = detectCodeLang(node, codeEl);
-      let rawCode = (codeEl.textContent || '').replace(/\\r\\n/g, '\\n');
+      let rawCode = (codeEl.textContent || '')
+        .replace(/\\r\\n/g, '\\n')
+        .replace(/\\u00A0/g, ' ')
+        .replace(/[\\u200B-\\u200D\\uFEFF]/g, '');
       if (rawCode.endsWith('\\n')) rawCode = rawCode.slice(0, -1);
-      const fence = rawCode.includes('\`\`\`') ? '\`\`\`\`' : '\`\`\`';
+      let maxTicks = 0;
+      const tickMatches = rawCode.match(/\`+/g);
+      if (tickMatches) {
+        for (const run of tickMatches) {
+          if (run.length > maxTicks) maxTicks = run.length;
+        }
+      }
+      const fence = '\`'.repeat(Math.max(3, maxTicks + 1));
       return '\\n' + fence + lang + '\\n' + rawCode + '\\n' + fence + '\\n';
     }
 
@@ -248,16 +270,24 @@ export function readChatStateScript(localRequestId = null) {
   const rateLimitAlert = alerts.find((t) => rateLimitRe.test(t)) || '';
   const nonQuotaAlert = alerts.find((t) => !rateLimitRe.test(t)) || '';
 
-  const statuses = [...document.querySelectorAll('[role="status"],[aria-live="polite"]')]
+  const statuses = [...document.querySelectorAll('[role="status"],[aria-live="polite"],[data-testid*="status" i],[data-testid*="connect" i]')]
     .filter((el) => visible(el) && isOutsideBubbles(el))
     .map((el) => (el.innerText || el.textContent || '').trim())
     .filter(Boolean);
   const connectingRe = /connecting\\.{0,3}|still\\s+sending|reconnecting|starting\\s+workspace|waking|đang\\s+kết\\s+nối|正在连接/i;
   const connecting = statuses.some((t) => connectingRe.test(t));
 
-  const hasStopSelector = [...document.querySelectorAll(${q(STOP_BUTTON)})].some((b) => visible(b) && !b.disabled);
+  const isLiveStopButton = (b) => {
+    if (!visibleDeep(b) || b.disabled) return false;
+    if (b.getAttribute('aria-disabled') === 'true') return false;
+    if (b.getAttribute('data-pel-click') === 'status_activity_stop_click') return false;
+    if (b.closest('aside, nav, [role="dialog"], .pointer-events-none')) return false;
+    if (getComputedStyle(b).pointerEvents === 'none') return false;
+    return true;
+  };
+  const hasStopSelector = [...document.querySelectorAll(${q(STOP_BUTTON)})].some(isLiveStopButton);
   const hasStopLabel = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
-    if (!visible(b) || b.disabled) return false;
+    if (!isLiveStopButton(b)) return false;
     const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
     const txt = (b.innerText || '').trim();
     return /^(stop|stop\\s+generating|stop\\s+response|dừng|停止|停止生成)$/i.test(label || txt);
@@ -276,7 +306,55 @@ export function readChatStateScript(localRequestId = null) {
     };
   });
 
-  const tail = document.body ? document.body.innerText.slice(-600) : '';
+  const bubbleSel = ${q(`${AGENT_BUBBLE},${USER_BUBBLE}`)};
+  let tailOutside = '';
+  if (document.body) {
+    try {
+      const walker = document.createTreeWalker(
+        document.body,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+        {
+          acceptNode(node) {
+            if (node.nodeType === 1) {
+              const tag = node.tagName;
+              if (
+                tag === 'SCRIPT' ||
+                tag === 'STYLE' ||
+                tag === 'NOSCRIPT' ||
+                tag === 'TEMPLATE' ||
+                node.matches?.(bubbleSel) ||
+                !visible(node)
+              ) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              return NodeFilter.FILTER_SKIP;
+            }
+            if (node.nodeType === 3) {
+              return node.nodeValue && node.nodeValue.trim()
+                ? NodeFilter.FILTER_ACCEPT
+                : NodeFilter.FILTER_SKIP;
+            }
+            return NodeFilter.FILTER_SKIP;
+          },
+        }
+      );
+      const parts = [];
+      let totalLen = 0;
+      let cur;
+      while ((cur = walker.nextNode())) {
+        const chunk = cur.nodeValue.trim();
+        parts.push(chunk);
+        totalLen += chunk.length + 1;
+        while (totalLen > 1800 && parts.length > 1) {
+          totalLen -= parts.shift().length + 1;
+        }
+      }
+      tailOutside = parts.join(' ').slice(-600);
+    } catch {
+      tailOutside = '';
+    }
+  }
+  const tail = tailOutside;
   return {
     agentCount: agentBubbles.length,
     userCount: userBubbles.length,
@@ -299,6 +377,7 @@ export function readChatStateScript(localRequestId = null) {
     approval: [...document.querySelectorAll(${q(APPROVAL_CARD)})].some((c) => visible(c)),
     attachments: atts,
     tail,
+    tailOutside,
   };
 })()`;
 }
@@ -369,8 +448,24 @@ export const INPUT_EMPTY = `!(document.querySelector(${q(INPUT)}) || { value: ''
 export function composerStateScript(expectedPath = "") {
   return `(() => {
   const ta = document.querySelector(${q(INPUT)});
+  const visibleDeep = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return false;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
   const stop = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
-    if (!b || b.disabled) return false;
+    if (!visibleDeep(b) || b.disabled) return false;
+    if (b.getAttribute('aria-disabled') === 'true') return false;
+    if (b.getAttribute('data-pel-click') === 'status_activity_stop_click') return false;
+    if (b.closest('aside, nav, [role="dialog"], .pointer-events-none')) return false;
+    if (getComputedStyle(b).pointerEvents === 'none') return false;
     const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
     const txt = (b.innerText || '').trim();
     return /^(stop|stop\\s+generating|stop\\s+response|dừng|停止|停止生成)$/i.test(label || txt);

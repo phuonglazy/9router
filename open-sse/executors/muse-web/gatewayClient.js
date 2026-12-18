@@ -262,13 +262,68 @@ function museHeaders(cookieHeader, accessToken = null, userAgent = DEFAULT_USER_
   return headers;
 }
 
-async function museFetch(path, { cookieHeader, accessToken = null, method = "GET", body, userAgent, signal } = {}) {
-  const response = await fetch(`https://muse.ai${path}`, {
-    method,
-    headers: museHeaders(cookieHeader, accessToken, userAgent),
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: signal ?? AbortSignal.timeout(20000),
-  });
+const GATEWAY_HTTP_TIMEOUT_MS = 20000;
+
+function createGatewayTimeoutSignal(signal, timeoutMs = GATEWAY_HTTP_TIMEOUT_MS, pathLabel = "") {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => {
+    controller.abort(signal?.reason || new DOMException("Aborted", "AbortError"));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason || new DOMException("Aborted", "AbortError"));
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  let timer = null;
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        timedOut = true;
+        controller.abort(new Error(`muse gateway: request timed out (${pathLabel})`));
+      }
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut && !signal?.aborted,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener?.("abort", onParentAbort);
+    },
+  };
+}
+
+async function museFetch(
+  path,
+  { cookieHeader, accessToken = null, method = "GET", body, userAgent, signal, timeoutMs = GATEWAY_HTTP_TIMEOUT_MS } = {}
+) {
+  const reqSig = createGatewayTimeoutSignal(signal, timeoutMs, path);
+  let response;
+  try {
+    response = await fetch(`https://muse.ai${path}`, {
+      method,
+      headers: museHeaders(cookieHeader, accessToken, userAgent),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: reqSig.signal,
+    });
+  } catch (err) {
+    if (reqSig.wasTimedOut()) {
+      throw new Error(`muse gateway: request timed out (${path})`);
+    }
+    throw err;
+  } finally {
+    reqSig.cleanup();
+  }
   const text = await response.text();
   let json = null;
   try {

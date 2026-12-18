@@ -17,6 +17,7 @@ import {
   completeMusePendingDelete,
   failMusePendingDelete,
   pruneExpiredMuseSessions,
+  releaseMusePendingDelete,
 } from "./sessionStore.js";
 import {
   deleteMuseSession,
@@ -82,27 +83,37 @@ export async function resolveMuseHistoryCleanupSetting(overrideMode = null) {
  * `resolveConnection` may return an already-open `MuseGatewayConnection` (so a
  * whole batch shares one handshake) or the raw credentials needed to open one.
  */
-async function resolveGatewayForCleanup(handle, customResolver = null) {
+async function resolveGatewayForCleanup(handle, customResolver = null, ownedByConn = null) {
   const connectionId = handle?.connectionId || null;
+  const connKey = connectionId || "__default__";
 
-  if (typeof customResolver === "function") {
-    const resolved = await customResolver(connectionId, handle);
-    if (resolved?.missing) return { missing: true, gateway: null };
-    if (resolved?.gateway) return { missing: false, gateway: resolved.gateway };
-    if (resolved?.cookieHeader && resolved?.WebSocketCtor) {
+  const fromResolved = async (resolved) => {
+    if (!resolved) return null;
+    if (resolved.defer) return { defer: true, gateway: null };
+    if (resolved.missing) return { missing: true, gateway: null };
+    if (resolved.gateway) return { missing: false, gateway: resolved.gateway };
+    if (resolved.cookieHeader && resolved.WebSocketCtor) {
+      const existingOwned = ownedByConn?.get(connKey);
+      if (existingOwned) return { missing: false, gateway: existingOwned, owned: false };
       const gateway = await openMuseGateway({
         cookieHeader: resolved.cookieHeader,
         WebSocketCtor: resolved.WebSocketCtor,
         userAgent: resolved.userAgent,
       });
+      ownedByConn?.set(connKey, gateway);
       return { missing: false, gateway, owned: true };
     }
+    return null;
+  };
+
+  if (typeof customResolver === "function") {
+    const out = await fromResolved(await customResolver(connectionId, handle));
+    if (out) return out;
   }
 
   if (typeof defaultConnectionResolver === "function") {
-    const resolved = await defaultConnectionResolver(connectionId, handle);
-    if (resolved?.missing) return { missing: true, gateway: null };
-    if (resolved?.gateway) return { missing: false, gateway: resolved.gateway };
+    const out = await fromResolved(await defaultConnectionResolver(connectionId, handle));
+    if (out) return out;
   }
 
   return { missing: true, gateway: null, reason: "no_gateway" };
@@ -111,7 +122,7 @@ async function resolveGatewayForCleanup(handle, customResolver = null) {
 /**
  * Drain one batch of queued deletes.
  *
- * @returns {Promise<{skipped:boolean,reason?:string,attempted:number,deleted:number,failed:number}>}
+ * @returns {Promise<{skipped:boolean,reason?:string,attempted:number,deleted:number,failed:number,deferred:number}>}
  */
 export async function runMuseCleanupPass({
   limit = DEFAULT_BATCH_LIMIT,
@@ -123,19 +134,36 @@ export async function runMuseCleanupPass({
   signal = undefined,
 } = {}) {
   if (isSweepRunning) {
-    return { skipped: true, reason: "already_running", attempted: 0, deleted: 0, failed: 0 };
+    return {
+      skipped: true,
+      reason: "already_running",
+      attempted: 0,
+      deleted: 0,
+      failed: 0,
+      deferred: 0,
+    };
   }
 
   const mode = await resolveMuseHistoryCleanupSetting(historyCleanupMode);
   if (mode === "off") {
-    return { skipped: true, reason: "history_cleanup_off", attempted: 0, deleted: 0, failed: 0 };
+    return {
+      skipped: true,
+      reason: "history_cleanup_off",
+      attempted: 0,
+      deleted: 0,
+      failed: 0,
+      deferred: 0,
+    };
   }
 
   isSweepRunning = true;
   let attempted = 0;
   let deleted = 0;
   let failed = 0;
-  let ownedGateway = null;
+  let deferred = 0;
+  const ownedGateways = [];
+  const ownedByConn = new Map();
+  const primaryCheckedGateways = new WeakMap();
 
   try {
     if (prune !== false) {
@@ -144,23 +172,26 @@ export async function runMuseCleanupPass({
 
     const batch = claimMusePendingDeletes(limit);
     if (batch.length === 0) {
-      return { skipped: false, attempted: 0, deleted: 0, failed: 0 };
+      return { skipped: false, attempted: 0, deleted: 0, failed: 0, deferred: 0 };
     }
 
-    let activeGateway = gateway;
-    // Never delete a thread that muse.ai flags as primary: that is the account's
-    // main conversation, not a throwaway thread.
-    let primaryIds = null;
-    if (activeGateway) {
+    const loadPrimaryIds = async (gw) => {
+      if (!gw) return null;
+      if (primaryCheckedGateways.has(gw)) {
+        return primaryCheckedGateways.get(gw);
+      }
+      let primaryIds = null;
       try {
-        const sessions = await listMuseSessions(activeGateway);
+        const sessions = await listMuseSessions(gw);
         primaryIds = new Set(
           sessions.filter((entry) => entry?.is_primary).map((entry) => entry?.session_id)
         );
       } catch {
         primaryIds = null;
       }
-    }
+      primaryCheckedGateways.set(gw, primaryIds);
+      return primaryIds;
+    };
 
     for (let index = 0; index < batch.length; index += 1) {
       if (signal?.aborted) break;
@@ -170,16 +201,17 @@ export async function runMuseCleanupPass({
       }
 
       const item = batch[index];
-      attempted += 1;
+      let itemGateway = gateway;
 
-      if (primaryIds?.has(item.sessionId)) {
-        completeMusePendingDelete(item.sessionId);
-        continue;
-      }
-
-      if (!activeGateway) {
-        const resolved = await resolveGatewayForCleanup(item, resolveConnection);
+      if (!itemGateway) {
+        const resolved = await resolveGatewayForCleanup(item, resolveConnection, ownedByConn);
+        if (resolved.defer) {
+          releaseMusePendingDelete(item.sessionId);
+          deferred += 1;
+          continue;
+        }
         if (resolved.missing || !resolved.gateway) {
+          attempted += 1;
           failMusePendingDelete(item.sessionId, {
             maxAttempts: MAX_CLEANUP_ATTEMPTS,
             permanent: Boolean(resolved.missing),
@@ -187,11 +219,18 @@ export async function runMuseCleanupPass({
           failed += 1;
           continue;
         }
-        activeGateway = resolved.gateway;
-        if (resolved.owned) ownedGateway = resolved.gateway;
+        itemGateway = resolved.gateway;
+        if (resolved.owned) ownedGateways.push(resolved.gateway);
       }
 
-      const result = await deleteMuseSession(activeGateway, item.sessionId);
+      attempted += 1;
+      const primaryIds = await loadPrimaryIds(itemGateway);
+      if (primaryIds?.has(item.sessionId)) {
+        completeMusePendingDelete(item.sessionId);
+        continue;
+      }
+
+      const result = await deleteMuseSession(itemGateway, item.sessionId);
       if (result.ok) {
         completeMusePendingDelete(item.sessionId);
         deleted += 1;
@@ -204,11 +243,11 @@ export async function runMuseCleanupPass({
       }
     }
 
-    return { skipped: false, attempted, deleted, failed };
+    return { skipped: false, attempted, deleted, failed, deferred };
   } finally {
-    if (ownedGateway) {
+    for (const gw of ownedGateways) {
       try {
-        ownedGateway.close();
+        gw.close();
       } catch {
         /* ignore close errors */
       }

@@ -3,16 +3,30 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockAcquireBrowserContext, mockReleaseBrowserContext, mockUpdateProviderConnection } =
-  vi.hoisted(() => ({
+const {
+  mockAcquireBrowserContext,
+  mockReleaseBrowserContext,
+  mockTouchBrowserContext,
+  mockPinBrowserContext,
+  mockUnpinBrowserContext,
+  mockUpdateProviderConnection,
+} = vi.hoisted(() => {
+  const unpin = vi.fn();
+  return {
     mockAcquireBrowserContext: vi.fn(),
     mockReleaseBrowserContext: vi.fn(),
+    mockTouchBrowserContext: vi.fn(() => true),
+    mockPinBrowserContext: vi.fn(() => unpin),
+    mockUnpinBrowserContext: unpin,
     mockUpdateProviderConnection: vi.fn(async () => ({})),
-  }));
+  };
+});
 
 vi.mock("open-sse/services/browserPool.js", () => ({
   acquireBrowserContext: mockAcquireBrowserContext,
   releaseBrowserContext: mockReleaseBrowserContext,
+  touchBrowserContext: mockTouchBrowserContext,
+  pinBrowserContext: mockPinBrowserContext,
 }));
 
 vi.mock("open-sse/executors/browserExecutableCheck.js", () => ({
@@ -34,12 +48,19 @@ import {
   extractMuseSessHash,
   isMuseThreadUrl,
   MuseWebAuthError,
+  MuseWebTimeoutError,
   renewSession,
   toMuseCookies,
 } from "open-sse/executors/muse-web/session.js";
 import * as dom from "open-sse/executors/muse-web/dom.js";
+import { createSSEStream } from "open-sse/utils/stream.js";
+import { FORMATS } from "open-sse/translator/formats.js";
 import { parseQuotaData } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 import {
+  computeConversationSkeletonFingerprint,
+  computeMessagesFingerprint,
+  computeSystemFingerprint,
+  computeToolsFingerprint,
   configureMuseSessionStorePersistenceForTests,
   flushMuseSessionStoreToDisk,
   getMuseConversationState,
@@ -47,15 +68,27 @@ import {
   resetMuseSessionStoreForTests,
   saveMuseConversationState,
 } from "open-sse/executors/muse-web/sessionStore.js";
+import { MUSE_HATCH_TOOL_GUARD } from "open-sse/executors/muse-web/prompt.js";
 import {
   acquireAccountLease,
   COMPOSER_IDLE_TIMEOUT_MS,
   isAccountBusy,
+  isMuseDeltaCooldownActive,
+  isThreadOpenInWarmTab,
+  MUSE_DELTA_COOLDOWN_MS,
+  MUSE_DELTA_STALL_THRESHOLD,
   MuseWebLeaseTimeoutError,
+  recordMuseDeltaStall,
+  recordMuseDeltaSuccess,
   resetMuseTabPoolForTests,
   resolveMuseAccountKey,
 } from "open-sse/executors/muse-web/tabPool.js";
-import { MuseWebExecutor } from "open-sse/executors/muse-web.js";
+import {
+  findTailAlignedDelta,
+  MuseWebExecutor,
+  resetMuseCleanupRegistryForTests,
+  resolveMuseCleanupConnection,
+} from "open-sse/executors/muse-web.js";
 import {
   getMuseWebUsage,
   resetMuseWebUsageCacheForTests,
@@ -335,6 +368,7 @@ describe("Muse Web Full Integration (Chat, Tools, Multimodal, Delta-Sync, Quota 
     vi.clearAllMocks();
     configureMuseSessionStorePersistenceForTests(null);
     resetMuseSessionStoreForTests();
+    resetMuseCleanupRegistryForTests();
     await resetMuseTabPoolForTests();
     resetMuseWebUsageCacheForTests();
     vi.stubGlobal(
@@ -1600,6 +1634,1421 @@ describe("Muse Web Full Integration (Chat, Tools, Multimodal, Delta-Sync, Quota 
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("7. Mid-Chat Disconnect Prevention (Phases 1-5)", () => {
+    const baseCreds = {
+      connectionId: "conn-muse-midchat",
+      apiKey: "hatch_sess=sess_tok_midchat; hatch_native_auth_device=dev_tok_midchat",
+    };
+    const sampleTools = [
+      {
+        type: "function",
+        function: {
+          name: "read_file",
+          description: "Read workspace file",
+          parameters: {
+            type: "object",
+            properties: { path: { type: "string" } },
+            required: ["path"],
+          },
+        },
+      },
+    ];
+
+    it(
+      "streams keepalive heartbeats in plain-text mode, flushes them cleanly, and forwards comments in STREAM_MODE.TRANSLATE",
+      async () => {
+        let replyVisible = false;
+        const customPage = {
+          isClosed: () => false,
+          url: () => "https://muse.ai/thread/t_keepalive_1",
+          on: () => {},
+          off: () => {},
+          context: () => ({
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+          }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/new", href: "https://muse.ai/thread/new", head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              return { ok: true, len: 10 };
+            }
+            if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) {
+              setTimeout(() => {
+                replyVisible = true;
+              }, 60);
+              return "clicked";
+            }
+            if (src.includes("window.__9rMuseNodeIds")) {
+              if (!replyVisible) {
+                return {
+                  agentCount: 0,
+                  userCount: 1,
+                  lastText: "",
+                  replyKeys: [],
+                  replyVersions: [],
+                  generating: true,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              return {
+                agentCount: 1,
+                userCount: 1,
+                lastText: "Delayed Muse answer",
+                replyKeys: ["attr:m1"],
+                replyVersions: ["attr:m1:h:19"],
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+        mockAcquireBrowserContext.mockResolvedValue({
+          id: "headless:muse-web:keepalive",
+          context: {
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+            newPage: vi.fn(async () => customPage),
+            close: vi.fn(async () => {}),
+          },
+        });
+
+        const executor = new MuseWebExecutor();
+        const res = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "Think slowly" }],
+            _pollIntervalMs: 10,
+            _keepaliveIntervalMs: 15,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+
+        expect(res.response.status).toBe(200);
+        const sseText = await res.response.text();
+        expect(sseText).toContain(": muse-keepalive");
+        expect(sseText).toContain("Delayed Muse answer");
+        expect(sseText).toContain("data: [DONE]");
+        expect(mockPinBrowserContext).toHaveBeenCalled();
+        expect(mockUnpinBrowserContext).toHaveBeenCalled();
+
+        // Verify STREAM_MODE.TRANSLATE forwards SSE comments for Claude/OpenAI Responses and skips Ollama.
+        const pumpTranslate = async (sourceFormat) => {
+          const ts = createSSEStream({
+            targetFormat: FORMATS.OPENAI,
+            sourceFormat,
+            provider: "muse-web",
+          });
+          const writer = ts.writable.getWriter();
+          const reader = ts.readable.getReader();
+          const outPromise = (async () => {
+            const dec = new TextDecoder();
+            let buf = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+            }
+            return buf + dec.decode();
+          })();
+          await writer.write(new TextEncoder().encode(": muse-keepalive\n\n"));
+          await writer.write(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({
+                id: "chatcmpl-1",
+                object: "chat.completion.chunk",
+                created: 1,
+                model: "muse-chat",
+                choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }],
+              })}\n\n`
+            )
+          );
+          await writer.write(new TextEncoder().encode("data: [DONE]\n\n"));
+          await writer.close();
+          return outPromise;
+        };
+
+        const claudeOut = await pumpTranslate(FORMATS.CLAUDE);
+        expect(claudeOut).toContain(": muse-keepalive");
+
+        const ollamaOut = await pumpTranslate(FORMATS.OLLAMA);
+        expect(ollamaOut).not.toContain(": muse-keepalive");
+      },
+      30000
+    );
+
+    it(
+      "returns an early 200 SSE Response for hasTools && stream and emits keepalive before tool_calls arrive",
+      async () => {
+        let toolReplyReady = false;
+        let capturedNonce = "";
+        const toolPage = {
+          isClosed: () => false,
+          url: () => "https://muse.ai/thread/t_tools_stream",
+          on: () => {},
+          off: () => {},
+          context: () => ({
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+          }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/new", href: "https://muse.ai/thread/new", head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              const m = /setter\.call\(ta,\s*("(?:\\.|[^"\\])*")\)/.exec(src);
+              const filled = m ? JSON.parse(m[1]) : "";
+              const nonceMatch = /"_nonce":\s*"([^"]+)"/.exec(filled);
+              if (nonceMatch) capturedNonce = nonceMatch[1];
+              return { ok: true, len: filled.length };
+            }
+            if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) {
+              return "clicked";
+            }
+            if (src.includes("window.__9rMuseNodeIds")) {
+              const reqMatch = /const reqId = ("(?:\\.|[^"\\])*");/.exec(src);
+              const reqId = reqMatch ? JSON.parse(reqMatch[1]) : "";
+              const replyText = toolReplyReady
+                ? `<tool>{"name":"read_file","arguments":{"path":"README.md"},"_nonce":"${capturedNonce}"}</tool>`
+                : "";
+              return {
+                agentCount: toolReplyReady ? 1 : 0,
+                userCount: 1,
+                lastText: replyText,
+                replyKeys: toolReplyReady ? ["attr:tool1"] : [],
+                replyVersions: toolReplyReady ? [`attr:tool1:h:${replyText.length}`] : [],
+                localUserFound: Boolean(reqId),
+                localReplyBound: Boolean(toolReplyReady),
+                localReplyText: replyText,
+                localReplyKey: toolReplyReady ? "attr:tool1" : "",
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+        mockAcquireBrowserContext.mockResolvedValue({
+          id: "headless:muse-web:toolstream",
+          context: {
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+            newPage: vi.fn(async () => toolPage),
+            close: vi.fn(async () => {}),
+          },
+        });
+
+        const executor = new MuseWebExecutor();
+        const res = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "Read README.md" }],
+            tools: sampleTools.map((t) => ({ ...t, function: { ...t.function } })),
+            _pollIntervalMs: 10,
+            _keepaliveIntervalMs: 15,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+
+        // executor.execute resolved BEFORE toolReplyReady flipped true!
+        expect(res.response.status).toBe(200);
+        setTimeout(() => {
+          toolReplyReady = true;
+        }, 50);
+
+        const sseText = await res.response.text();
+        expect(sseText).toContain(": muse-keepalive");
+        expect(sseText).toContain("read_file");
+        expect(sseText).toContain('"finish_reason":"tool_calls"');
+        expect(sseText).toContain("data: [DONE]");
+      },
+      30000
+    );
+
+    it(
+      "waits for pollChat shutdown on stream cancel() before releasing accountLease and recovers on transient eval errors / DOM re-renders / broken warm tabs",
+      async () => {
+        const accountKey = resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey);
+        let evalCalls = 0;
+        let phase = "cancel-hold";
+        let warmBrokenThrowsLeft = 1;
+        let warmBrokenSent = false;
+
+        const buildDynamicPage = () => {
+          let closed = false;
+          let attachedErr = false;
+          return {
+            isClosed: () => closed,
+            url: () => "https://muse.ai/thread/t_dyn_1",
+            on: () => {},
+            off: () => {},
+            context: () => ({
+              addCookies: vi.fn(async () => {}),
+              cookies: vi.fn(async () => []),
+            }),
+            keyboard: { press: vi.fn(async () => {}) },
+            goto: vi.fn(async () => {}),
+            close: vi.fn(async () => {
+              closed = true;
+            }),
+            evaluate: async (script) => {
+              const src = String(script || "");
+              if (src === dom.PAGE_STATE) {
+                return { ready: true, hasInput: true, path: "/thread/t_dyn_1", href: "https://muse.ai/thread/t_dyn_1", head: "" };
+              }
+              if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+                return { ok: true, len: 10 };
+              }
+              if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+                return { hasInput: true, value: "", generating: false };
+              }
+              if (src === dom.CLICK_SEND) {
+                if (phase === "warm-broken") {
+                  warmBrokenSent = true;
+                }
+                return "clicked";
+              }
+              if (src.includes("window.__9rMuseNodeIds")) {
+                evalCalls += 1;
+                if (phase === "cancel-hold") {
+                  return {
+                    agentCount: 0,
+                    userCount: 1,
+                    lastText: "",
+                    replyKeys: [],
+                    replyVersions: [],
+                    generating: true,
+                    tail: "",
+                    tailOutside: "",
+                  };
+                }
+                if (phase === "eval-errors-and-rerender") {
+                  if (evalCalls <= 2) {
+                    return {
+                      agentCount: 0,
+                      userCount: 1,
+                      lastText: "",
+                      replyKeys: [],
+                      replyVersions: [],
+                      generating: true,
+                      tail: "Connecting...", // inside user bubble tail, NOT tailOutside -> must NOT stall!
+                      tailOutside: "",
+                    };
+                  }
+                  if (evalCalls <= 5 && !attachedErr) {
+                    if (evalCalls === 5) attachedErr = true;
+                    throw new Error("Execution context was destroyed");
+                  }
+                  // Poll 6-24: generating=true unchanged for 18 polls (> old 12 limit!) with non-monotonic re-render at poll 8
+                  if (evalCalls <= 7) {
+                    return {
+                      agentCount: 1,
+                      userCount: 1,
+                      lastText: "Here is code:\n\n```python\nprint(1)",
+                      replyKeys: ["attr:r1"],
+                      replyVersions: ["attr:r1:v1"],
+                      generating: true,
+                      tail: "",
+                      tailOutside: "",
+                    };
+                  }
+                  if (evalCalls <= 26) {
+                    return {
+                      agentCount: 1,
+                      userCount: 1,
+                      lastText: "Here is code:\n```python\nprint(1)\nprint(2)",
+                      replyKeys: ["attr:r1"],
+                      replyVersions: ["attr:r1:v2"],
+                      generating: true,
+                      tail: "",
+                      tailOutside: "",
+                    };
+                  }
+                  return {
+                    agentCount: 1,
+                    userCount: 1,
+                    lastText: "Here is code:\n```python\nprint(1)\nprint(2)\nprint(3)",
+                    replyKeys: ["attr:r1"],
+                    replyVersions: ["attr:r1:v3"],
+                    generating: false,
+                    tail: "",
+                    tailOutside: "",
+                  };
+                }
+                if (phase === "warm-broken") {
+                  if (warmBrokenThrowsLeft > 0) {
+                    warmBrokenThrowsLeft -= 1;
+                    // Fail readChatState (base) on warm reuse before CLICK_SEND
+                    throw new Error("Target page, context or browser has been closed");
+                  }
+                  if (!warmBrokenSent) {
+                    return {
+                      agentCount: 0,
+                      userCount: 0,
+                      lastText: "",
+                      replyKeys: [],
+                      replyVersions: [],
+                      generating: false,
+                      tail: "",
+                      tailOutside: "",
+                    };
+                  }
+                  return {
+                    agentCount: 1,
+                    userCount: 1,
+                    lastText: "COLD_RECOVERED",
+                    replyKeys: ["attr:cold1"],
+                    replyVersions: ["attr:cold1:v1"],
+                    generating: false,
+                    tail: "",
+                    tailOutside: "",
+                  };
+                }
+              }
+              return {};
+            },
+          };
+        };
+
+        mockAcquireBrowserContext.mockResolvedValue({
+          id: "headless:muse-web:recovery",
+          context: {
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+            newPage: vi.fn(async () => buildDynamicPage()),
+            close: vi.fn(async () => {}),
+          },
+        });
+
+        const executor = new MuseWebExecutor();
+
+        // A. Stream cancel waits for cleanup and releases lease cleanly
+        const cancelRes = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "Stream cancel test" }],
+            _pollIntervalMs: 10,
+            _keepaliveIntervalMs: 20,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+        expect(isAccountBusy(accountKey)).toBe(true);
+        const reader = cancelRes.response.body.getReader();
+        await reader.cancel();
+        expect(isAccountBusy(accountKey)).toBe(false);
+
+        // B. 3 transient eval errors + >12 quiet polls while generating=true + DOM re-render + bubble-safe Connecting...
+        evalCalls = 0;
+        phase = "eval-errors-and-rerender";
+        const streamRes = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "Explain Connecting... please" }],
+            _pollIntervalMs: 5,
+            _stallAfterMs: 5,
+            _keepaliveIntervalMs: 0,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+        const sse = await streamRes.response.text();
+        const assembled = sse
+          .split("\n")
+          .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+          .map((line) => JSON.parse(line.slice(6)).choices?.[0]?.delta?.content || "")
+          .join("");
+        expect(assembled).toBe("Here is code:\n\n```python\nprint(1)\nprint(2)\nprint(3)");
+        expect(isAccountBusy(accountKey)).toBe(false);
+
+        // C. Warm tab dies before sendPrompt -> recovers via 1x cold tab retry
+        phase = "warm-broken";
+        warmBrokenThrowsLeft = 1;
+        warmBrokenSent = false;
+        const warmRecoverRes = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "After warm death" }],
+            _pollIntervalMs: 5,
+            _threadUrlSettleMs: 0,
+          },
+          stream: false,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+        expect(warmRecoverRes.response.status).toBe(200);
+        const warmJson = await warmRecoverRes.response.json();
+        expect(warmJson.choices[0].message.content).toBe("COLD_RECOVERED");
+
+        // D. Multi-account cleanup registry defers when thread is open in warm tab
+        const openThreadId = "t_dyn_1";
+        expect(isThreadOpenInWarmTab(accountKey, openThreadId)).toBe(true);
+        await expect(
+          resolveMuseCleanupConnection(baseCreds.connectionId, { sessionId: openThreadId })
+        ).resolves.toMatchObject({ defer: true });
+      },
+      30000
+    );
+
+    it("wakes VM only when not RUNNING when wakeOnlyIfNotRunning is enabled", async () => {
+      const fetchCalls = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url, init) => {
+          fetchCalls.push({ url: String(url), method: init?.method || "GET" });
+          if (String(url).includes("/api/session")) {
+            return new Response(
+              JSON.stringify({ status: "assigned", vm_id: "vm_wake_1", vm_state: "RUNNING" }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        })
+      );
+
+      await renewSession("hatch_sess=s1; hatch_native_auth_device=d1", {
+        wakeVm: true,
+        wakeOnlyIfNotRunning: true,
+        confirmVmRunning: true,
+      });
+      expect(fetchCalls.some((c) => c.url.includes("/vm/wake"))).toBe(false);
+
+      fetchCalls.length = 0;
+      let sessionPoll = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url, init) => {
+          fetchCalls.push({ url: String(url), method: init?.method || "GET" });
+          if (String(url).includes("/api/session")) {
+            sessionPoll += 1;
+            return new Response(
+              JSON.stringify({
+                status: "assigned",
+                vm_id: "vm_wake_2",
+                vm_state: sessionPoll === 1 ? "STOPPED" : "RUNNING",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        })
+      );
+
+      await renewSession("hatch_sess=s1; hatch_native_auth_device=d1", {
+        wakeVm: true,
+        wakeOnlyIfNotRunning: true,
+        confirmVmRunning: true,
+        pollIntervalMs: 50,
+        confirmSeconds: 2,
+      });
+      expect(fetchCalls.some((c) => c.url.includes("/vm/wake"))).toBe(true);
+    });
+
+    it(
+      "ignores WeakMap key churn on pre-prompt Turn N-1 bubble (replyAfterUser=false) and streams unbroken code fences without tail truncation",
+      async () => {
+        let pollStep = 0;
+        let sentCount = 0;
+        const customPage = {
+          isClosed: () => false,
+          url: () => "https://muse.ai/thread/t_live_bug_1",
+          on: () => {},
+          off: () => {},
+          context: () => ({
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+          }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/t_live_bug_1", href: "https://muse.ai/thread/t_live_bug_1", head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              return { ok: true, len: 10 };
+            }
+            if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) {
+              sentCount += 1;
+              return "clicked";
+            }
+            if (src.includes("window.__9rMuseNodeIds")) {
+              // Before CLICK_SEND (base): Turn 1 bubble exists with text "Đã nhớ rồi."
+              if (sentCount === 0) {
+                return {
+                  agentCount: 1,
+                  userCount: 1,
+                  lastText: "Đã nhớ rồi.",
+                  userKey: "n1",
+                  replyAfterUser: true,
+                  replyKeys: ["n2"],
+                  replyVersions: ["n2:abc:11"],
+                  generating: false,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              pollStep += 1;
+              // Polls 1-2: Turn 2 user bubble mounted (n3), React remounted Turn 1 bubble as "n4",
+              // so `lastKey` changed ("n4") while `replyAfterUser === false` and `lastText === baseText`.
+              if (pollStep <= 2) {
+                return {
+                  agentCount: 1,
+                  userCount: 2,
+                  lastText: "Đã nhớ rồi.",
+                  userKey: "n3",
+                  replyAfterUser: false,
+                  replyKeys: ["n4"],
+                  replyVersions: ["n4:abc:11"],
+                  generating: true,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              // Poll 3: Real Turn 2 bubble renders streaming `<pre>` code block with temporary closing fence
+              if (pollStep === 3) {
+                return {
+                  agentCount: 2,
+                  userCount: 2,
+                  lastText: "```go\npackage main\nimport \"fmt\"\n```",
+                  userKey: "n3",
+                  replyAfterUser: true,
+                  replyKeys: ["n4", "n5"],
+                  replyVersions: ["n4:abc:11", "n5:def:31"],
+                  generating: true,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              // Poll 4: Streaming inside `<pre>` grows with a >450 char burst while generating=true
+              if (pollStep === 4) {
+                const bigBody = "\n\nfunc main() {\n  fmt.Println(\"Hello\")\n  // " + "x".repeat(450) + "\n}";
+                return {
+                  agentCount: 2,
+                  userCount: 2,
+                  lastText: `\`\`\`go\npackage main\nimport "fmt"${bigBody}\n\`\`\``,
+                  userKey: "n3",
+                  replyAfterUser: true,
+                  replyKeys: ["n4", "n5"],
+                  replyVersions: ["n4:abc:11", "n5:ghi:520"],
+                  generating: true,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              // Poll 5+: Done (generating=false) -> closes the single fence cleanly
+              const bigBody = "\n\nfunc main() {\n  fmt.Println(\"Hello\")\n  // " + "x".repeat(450) + "\n}";
+              return {
+                agentCount: 2,
+                userCount: 2,
+                lastText: `\`\`\`go\npackage main\nimport "fmt"${bigBody}\n\`\`\``,
+                userKey: "n3",
+                replyAfterUser: true,
+                replyKeys: ["n4", "n5"],
+                replyVersions: ["n4:abc:11", "n5:ghi:520"],
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+
+        mockAcquireBrowserContext.mockResolvedValue({
+          id: "headless:muse-web:livefix",
+          context: {
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+            newPage: vi.fn(async () => customPage),
+            close: vi.fn(async () => {}),
+          },
+        });
+
+        const executor = new MuseWebExecutor();
+        const res = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [{ role: "user", content: "Write Go Hello World" }],
+            _pollIntervalMs: 5,
+            _keepaliveIntervalMs: 0,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: null,
+        });
+
+        const sse = await res.response.text();
+        const text = sse
+          .split("\n")
+          .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+          .map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || "")
+          .join("");
+
+        expect(text).not.toContain("Đã nhớ rồi.");
+        expect(text).toContain("func main()");
+        // Only one opening fence and one closing fence (never split mid-code!).
+        expect(text.match(/```/g)).toHaveLength(2);
+        expect(text.endsWith("\n```")).toBe(true);
+
+        // Direct unit verification of findTailAlignedDelta + dom TreeWalker/Stop filters
+        const aligned = findTailAlignedDelta(
+          "Intro line.\n\n```json\n{\"a\": 1}",
+          "Intro line.\n```json\n{\"a\": 1},\n  \"b\": " + "2".repeat(500) + "\n```"
+        );
+        expect(aligned.delta.startsWith(",\n  \"b\": ")).toBe(true);
+        expect(dom.CHAT_STATE).toContain("createTreeWalker");
+        expect(dom.CHAT_STATE).toContain("status_activity_stop_click");
+        expect(dom.COMPOSER_STATE).toContain("status_activity_stop_click");
+      },
+      30000
+    );
+
+    it(
+      "ignores late-hydrating Turn N-1 bubble matching staleAssistantText when baseCount was 0 in delta mode",
+      async () => {
+        const {
+          computeMessagesFingerprint,
+          computeSystemFingerprint,
+          computeToolsFingerprint,
+        } = await import("open-sse/executors/muse-web/sessionStore.js");
+        const prefixMsgs = [
+          { role: "user", content: "Remember secret" },
+          { role: "assistant", content: "Đã nhớ mã bí mật của bạn." },
+        ];
+        saveMuseConversationState("sess-stale-hydrate", {
+          connectionId: baseCreds.connectionId,
+          threadUrl: "https://muse.ai/thread/t_hydrate_1",
+          turnIndex: 1,
+          isExplicitSession: true,
+          sentNonSystemCount: prefixMsgs.length,
+          sentNonSystemHash: computeMessagesFingerprint(prefixMsgs),
+          systemHash: computeSystemFingerprint(prefixMsgs),
+          toolsHash: computeToolsFingerprint(null),
+        });
+
+        let pollCall = 0;
+        let sent = false;
+        const hydratePage = {
+          isClosed: () => false,
+          url: () => "https://muse.ai/thread/t_hydrate_1",
+          on: () => {},
+          off: () => {},
+          context: () => ({
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+          }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/t_hydrate_1", href: "https://muse.ai/thread/t_hydrate_1", head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              return { ok: true, len: 10 };
+            }
+            if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) {
+              sent = true;
+              return "clicked";
+            }
+            if (src.includes("window.__9rMuseNodeIds")) {
+              // Base snapshot ran before Turn 1 bubble hydrated (`agentCount === 0`)
+              if (!sent) {
+                return {
+                  agentCount: 0,
+                  userCount: 0,
+                  lastText: "",
+                  replyKeys: [],
+                  replyVersions: [],
+                  generating: false,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              pollCall += 1;
+              // Poll 1-2: Turn 1's bubble hydrates with stale text (`agentCount === 1`) -> must be skipped!
+              if (pollCall <= 2) {
+                return {
+                  agentCount: 1,
+                  userCount: 1,
+                  lastText: "Đã nhớ mã bí mật của bạn.",
+                  userKey: "u1",
+                  replyAfterUser: true,
+                  replyKeys: ["a1"],
+                  replyVersions: ["a1:1"],
+                  generating: true,
+                  tail: "",
+                  tailOutside: "",
+                };
+              }
+              // Poll 3+: Actual Turn 2 bubble renders
+              return {
+                agentCount: 2,
+                userCount: 2,
+                lastText: "5 lợi ích của unit test.",
+                userKey: "u2",
+                replyAfterUser: true,
+                replyKeys: ["a1", "a2"],
+                replyVersions: ["a1:1", "a2:1"],
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+
+        mockAcquireBrowserContext.mockResolvedValue({
+          id: "headless:muse-web:hydrate",
+          context: {
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+            newPage: vi.fn(async () => hydratePage),
+            close: vi.fn(async () => {}),
+          },
+        });
+
+        const executor = new MuseWebExecutor();
+        const res = await executor.execute({
+          model: "muse-chat",
+          body: {
+            messages: [
+              { role: "user", content: "Remember secret" },
+              { role: "assistant", content: "Đã nhớ mã bí mật của bạn." },
+              { role: "user", content: "List 5 unit test benefits" },
+            ],
+            _pollIntervalMs: 5,
+            _keepaliveIntervalMs: 0,
+            _threadUrlSettleMs: 0,
+          },
+          stream: true,
+          credentials: baseCreds,
+          explicitSessionId: "sess-stale-hydrate",
+        });
+
+        const sse = await res.response.text();
+        const text = sse
+          .split("\n")
+          .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+          .map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || "")
+          .join("");
+        expect(text).toBe("5 lợi ích của unit test.");
+      },
+      30000
+    );
+  });
+
+  describe("8. OpenCode Coding Agent Hardening & Fresh-Thread Repair", () => {
+    const baseCreds = {
+      connectionId: "conn-muse-opencode",
+      apiKey: "hatch_sess=sess_tok_opencode; hatch_native_auth_device=dev_tok_opencode",
+    };
+    const openCodeTools = [
+      {
+        type: "function",
+        function: {
+          name: "bash",
+          description: "Execute shell command on Windows",
+          parameters: {
+            type: "object",
+            required: ["command", "description"],
+            properties: {
+              command: { type: "string" },
+              description: { type: "string" },
+            },
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "read",
+          parameters: {
+            type: "object",
+            required: ["filePath"],
+            properties: { filePath: { type: "string" } },
+          },
+        },
+      },
+    ];
+
+    it("never injects <tool> catalogue when bash/shell tool is present, and honours tool_choice='none'", async () => {
+      const sentPrompts = [];
+      const page = {
+        isClosed: () => false,
+        url: () => "https://muse.ai/thread/t_opencode_1",
+        on: () => {},
+        off: () => {},
+        context: () => ({
+          addCookies: vi.fn(async () => {}),
+          cookies: vi.fn(async () => []),
+        }),
+        keyboard: { press: vi.fn(async () => {}) },
+        goto: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        evaluate: async (script) => {
+          const src = String(script || "");
+          if (src === dom.PAGE_STATE) {
+            return { ready: true, hasInput: true, path: "/thread/new", href: "https://muse.ai/thread/new", head: "" };
+          }
+          if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+            const m = /setter\.call\(ta,\s*("(?:\\.|[^"\\])*")\)/.exec(src);
+            sentPrompts.push(m ? JSON.parse(m[1]) : "");
+            return { ok: true, len: 100 };
+          }
+          if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+            return { hasInput: true, value: "", generating: false };
+          }
+          if (src === dom.CLICK_SEND) return "clicked";
+          if (src.includes("window.__9rMuseNodeIds")) {
+            const replyText =
+              sentPrompts.length === 1
+                ? "```powershell\nnode test.js\n```"
+                : "Xin chào! Tôi sẵn sàng hỗ trợ.";
+            return {
+              agentCount: sentPrompts.length,
+              userCount: sentPrompts.length,
+              lastText: replyText,
+              replyKeys: [`attr:m${sentPrompts.length}`],
+              replyVersions: [`attr:m${sentPrompts.length}:1`],
+              localUserFound: true,
+              localReplyBound: true,
+              localReplyText: replyText,
+              localReplyKey: `attr:m${sentPrompts.length}`,
+              generating: false,
+              tail: "",
+              tailOutside: "",
+            };
+          }
+          return {};
+        },
+      };
+
+      mockAcquireBrowserContext.mockResolvedValue({
+        id: "headless:muse-web:opencode1",
+        context: {
+          addCookies: vi.fn(async () => {}),
+          cookies: vi.fn(async () => []),
+          newPage: vi.fn(async () => page),
+          close: vi.fn(async () => {}),
+        },
+      });
+
+      const executor = new MuseWebExecutor();
+      const res1 = await executor.execute({
+        model: "muse-chat",
+        body: {
+          messages: [
+            { role: "system", content: "You are OpenCode." },
+            { role: "user", content: "Chạy node test.js kiểm tra." },
+          ],
+          tools: openCodeTools,
+          _pollIntervalMs: 5,
+          _threadUrlSettleMs: 0,
+        },
+        stream: false,
+        credentials: baseCreds,
+        explicitSessionId: null,
+      });
+
+      const json1 = await res1.response.json();
+      expect(sentPrompts[0]).not.toContain("<tool>");
+      expect(sentPrompts[0]).not.toContain("Available tools:");
+      expect(json1.choices[0].finish_reason).toBe("tool_calls");
+      const tcArgs = JSON.parse(json1.choices[0].message.tool_calls[0].function.arguments);
+      expect(tcArgs.command).toContain("node test.js");
+      expect(tcArgs.description).toBe("node test.js");
+
+      // With tool_choice: "none", tool mode is disabled and no "Nhiệm vụ shell:" framing occurs.
+      const resNone = await executor.execute({
+        model: "muse-chat",
+        body: {
+          messages: [{ role: "user", content: "Chào bạn" }],
+          tools: openCodeTools,
+          tool_choice: "none",
+          _pollIntervalMs: 5,
+          _threadUrlSettleMs: 0,
+        },
+        stream: false,
+        credentials: baseCreds,
+        explicitSessionId: null,
+      });
+      const jsonNone = await resNone.response.json();
+      expect(sentPrompts[1]).not.toContain("Nhiệm vụ shell:");
+      expect(sentPrompts[1]).not.toContain(MUSE_HATCH_TOOL_GUARD);
+      expect(jsonNone.choices[0].finish_reason).toBe("stop");
+      expect(jsonNone.choices[0].message.content).toContain("Xin chào!");
+    });
+
+    it("sends full handoff prompt and persists new thread URL when delta auto-repair falls back to a fresh thread", async () => {
+      const sentByPage = [];
+      let currentUrl = "https://muse.ai/thread/t_old_declined";
+      const makeMockPage = (roleTag) => {
+        let filledCount = 0;
+        const page = {
+          isClosed: () => false,
+          url: () => (roleTag === "old" ? currentUrl : "https://muse.ai/thread/t_fresh_ok"),
+          on: () => {},
+          off: () => {},
+          context: () => ({
+            addCookies: vi.fn(async () => {}),
+            cookies: vi.fn(async () => []),
+          }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async (target) => {
+            if (roleTag === "old" && target === "https://muse.ai/thread/new") {
+              currentUrl = "https://muse.ai/thread/t_old_declined";
+            }
+          }),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/x", href: page.url(), head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              const m = /setter\.call\(ta,\s*("(?:\\.|[^"\\])*")\)/.exec(src);
+              const txt = m ? JSON.parse(m[1]) : "";
+              filledCount += 1;
+              sentByPage.push({ roleTag, idx: filledCount, txt });
+              return { ok: true, len: txt.length };
+            }
+            if (src === dom.COMPOSER_STATE || src.startsWith("(() => {\n  const ta = document.querySelector(\"textarea\");")) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) return "clicked";
+            if (src.includes("window.__9rMuseNodeIds")) {
+              const replyText =
+                roleTag === "old"
+                  ? "VM Linux không có ổ C:\\ của bạn."
+                  : "```powershell\nSet-Content -Path 'out.txt' -Value 'fixed'\n```";
+              return {
+                agentCount: filledCount,
+                userCount: filledCount,
+                lastText: replyText,
+                replyKeys: [`attr:${roleTag}_${filledCount}`],
+                replyVersions: [`attr:${roleTag}_${filledCount}:1`],
+                localUserFound: true,
+                localReplyBound: true,
+                localReplyText: replyText,
+                localReplyKey: `attr:${roleTag}_${filledCount}`,
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+        return page;
+      };
+
+      let pageIdx = 0;
+      mockAcquireBrowserContext.mockResolvedValue({
+        id: "headless:muse-web:freshrep",
+        context: {
+          addCookies: vi.fn(async () => {}),
+          cookies: vi.fn(async () => []),
+          newPage: vi.fn(async () => {
+            pageIdx += 1;
+            return pageIdx === 1 ? makeMockPage("old") : makeMockPage("fresh");
+          }),
+          close: vi.fn(async () => {}),
+        },
+      });
+
+      const baseMessages = [{ role: "user", content: "Inspect README_OLD.md" }];
+      saveMuseConversationState("sess-fresh-rep", {
+        connectionId: baseCreds.connectionId,
+        threadUrl: "https://muse.ai/thread/t_old_declined",
+        turnIndex: 1,
+        isExplicitSession: true,
+        sentNonSystemCount: 1,
+        sentNonSystemHash: computeMessagesFingerprint(baseMessages),
+        sentSkeletonHash: computeConversationSkeletonFingerprint(baseMessages),
+        systemHash: computeSystemFingerprint(baseMessages),
+        toolsHash: computeToolsFingerprint(openCodeTools),
+      });
+
+      const executor = new MuseWebExecutor();
+      const res = await executor.execute({
+        model: "muse-chat",
+        body: {
+          messages: [
+            ...baseMessages,
+            { role: "assistant", content: "OK" },
+            { role: "user", content: "Sửa file out.txt thành fixed" },
+          ],
+          tools: openCodeTools,
+          _pollIntervalMs: 5,
+          _threadUrlSettleMs: 0,
+        },
+        stream: false,
+        credentials: baseCreds,
+        explicitSessionId: "sess-fresh-rep",
+      });
+
+      expect(res.response.status).toBe(200);
+      expect(res.response.headers.get("x-9router-muse-tool-repaired")).toBe("1");
+      expect(res.response.headers.get("x-9router-muse-thread-id")).toBe("t_fresh_ok");
+
+      const json = await res.response.json();
+      expect(json.choices[0].finish_reason).toBe("tool_calls");
+      expect(JSON.parse(json.choices[0].message.tool_calls[0].function.arguments).command).toContain(
+        "out.txt"
+      );
+
+      // Fresh-thread prompt MUST include full history (`Inspect README_OLD.md`), NOT delta only!
+      const freshSent = sentByPage.find((item) => item.roleTag === "fresh");
+      expect(freshSent).toBeDefined();
+      expect(freshSent.txt).toContain("Inspect README_OLD.md");
+      expect(freshSent.txt).toContain("Sửa file out.txt thành fixed");
+      // Never duplicate [Request-ID: ...] markers
+      expect(freshSent.txt.match(/\[Request-ID:/g)).toHaveLength(1);
+
+      // Persisted session must point to the NEW healthy thread URL, not t_old_declined!
+      const saved = getMuseConversationState("sess-fresh-rep", baseCreds.connectionId, "muse-chat");
+      expect(saved.threadUrl).toBe("https://muse.ai/thread/t_fresh_ok");
+
+      // Declined refusal with shell tool skips wasted in-place repair on the refused old thread
+      expect(sentByPage.filter((item) => item.roleTag === "old")).toHaveLength(1);
+    });
+  });
+
+  describe("9. Hang Elimination & Delta Circuit-Breaker Hardening", () => {
+    const baseCreds = {
+      connectionId: "conn-muse-hard",
+      apiKey: "hatch_sess=sess_tok_hard; hatch_native_auth_device=dev_tok_hard",
+    };
+
+    it("enforces renewSession timeoutMs even when caller passes an active signal, and aborts immediately on caller abort", async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn((_url, init) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal.reason || new DOMException("Aborted", "AbortError")),
+            { once: true }
+          );
+        });
+      });
+
+      try {
+        const callerCtrl = new AbortController();
+        const tStart = Date.now();
+        await expect(
+          renewSession(baseCreds.apiKey, {
+            timeoutMs: 60,
+            confirmVmRunning: false,
+            signal: callerCtrl.signal,
+          })
+        ).rejects.toBeInstanceOf(MuseWebTimeoutError);
+        expect(Date.now() - tStart).toBeLessThan(1000);
+
+        const quickAbortCtrl = new AbortController();
+        setTimeout(() => quickAbortCtrl.abort(new DOMException("Client gone", "AbortError")), 25);
+        await expect(
+          renewSession(baseCreds.apiKey, {
+            timeoutMs: 5000,
+            confirmVmRunning: false,
+            signal: quickAbortCtrl.signal,
+          })
+        ).rejects.toMatchObject({ name: "AbortError" });
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it("breaks out of hung page.evaluate() in pollChat after 3 consecutive eval timeouts, marks tab.broken, and bounds stream cancel()", async () => {
+      globalThis.fetch = vi.fn(async () =>
+        new Response(JSON.stringify({ status: "assigned", vm_id: "vm-eval", vm_state: "RUNNING" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      );
+
+      let evalPollCount = 0;
+      const hungPage = {
+        isClosed: () => false,
+        url: () => "https://muse.ai/thread/t_eval_hung",
+        on: () => {},
+        off: () => {},
+        context: () => ({ addCookies: vi.fn(async () => {}), cookies: vi.fn(async () => []) }),
+        keyboard: { press: vi.fn(async () => {}) },
+        goto: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        evaluate: async (script) => {
+          const src = String(script || "");
+          if (src === dom.PAGE_STATE) {
+            return { ready: true, hasInput: true, path: "/thread/new", href: "https://muse.ai/thread/new", head: "" };
+          }
+          if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+            return { ok: true, len: 10 };
+          }
+          if (src === dom.COMPOSER_STATE) {
+            return { hasInput: true, value: "", generating: false };
+          }
+          if (src === dom.CLICK_SEND) return "clicked";
+          if (src.includes("window.__9rMuseNodeIds")) {
+            evalPollCount += 1;
+            if (evalPollCount === 1) {
+              return { agentCount: 0, userCount: 0, lastText: "", replyKeys: [], replyVersions: [], generating: false, tail: "", tailOutside: "" };
+            }
+            // Simulate frozen Chromium renderer where page.evaluate never resolves
+            return new Promise(() => {});
+          }
+          return {};
+        },
+      };
+
+      mockAcquireBrowserContext.mockResolvedValue({
+        id: "headless:muse-web:evalhang",
+        context: {
+          addCookies: vi.fn(async () => {}),
+          cookies: vi.fn(async () => []),
+          newPage: vi.fn(async () => hungPage),
+          close: vi.fn(async () => {}),
+        },
+      });
+
+      const executor = new MuseWebExecutor();
+      const started = Date.now();
+      const hungRes = await executor.execute({
+        model: "muse-chat",
+        body: {
+          messages: [{ role: "user", content: "Trigger renderer freeze" }],
+          _pollIntervalMs: 5,
+          _evalTimeoutMs: 35,
+          _threadUrlSettleMs: 0,
+        },
+        stream: false,
+        credentials: baseCreds,
+        explicitSessionId: null,
+      });
+
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(hungRes.response.status).toBe(504);
+      const errJson = await hungRes.response.json();
+      expect(errJson.error.message).toContain("stopped responding");
+      expect(hungPage.close).toHaveBeenCalled();
+
+      // Verify stream cancel() does not hang even when poll evaluate freezes
+      evalPollCount = 0;
+      const streamRes = await executor.execute({
+        model: "muse-chat",
+        body: {
+          messages: [{ role: "user", content: "Cancel frozen stream" }],
+          _pollIntervalMs: 5,
+          _evalTimeoutMs: 400,
+          _keepaliveIntervalMs: 20,
+          _threadUrlSettleMs: 0,
+        },
+        stream: true,
+        credentials: baseCreds,
+        explicitSessionId: null,
+      });
+      expect(streamRes.response.status).toBe(200);
+      const reader = streamRes.response.body.getReader();
+      await reader.read();
+      const cancelStart = Date.now();
+      await reader.cancel("client abort");
+      expect(Date.now() - cancelStart).toBeLessThan(1000);
+    });
+
+    it("recovers 1x from stalled delta -> full thread and activates per-account delta circuit breaker after 2 stalls", async () => {
+      globalThis.fetch = vi.fn(async () =>
+        new Response(JSON.stringify({ status: "assigned", vm_id: "vm-cb", vm_state: "RUNNING" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      );
+
+      const acctKey = resolveMuseAccountKey(baseCreds.connectionId, baseCreds.apiKey);
+      expect(isMuseDeltaCooldownActive(acctKey)).toBe(false);
+      recordMuseDeltaStall(acctKey, 1_000_000);
+      expect(isMuseDeltaCooldownActive(acctKey, 1_000_000)).toBe(false);
+      const tripped = recordMuseDeltaStall(acctKey, 1_000_100);
+      expect(tripped.consecutiveDeltaStalls).toBe(MUSE_DELTA_STALL_THRESHOLD);
+      expect(isMuseDeltaCooldownActive(acctKey, 1_000_200)).toBe(true);
+      expect(isMuseDeltaCooldownActive(acctKey, 1_000_100 + MUSE_DELTA_COOLDOWN_MS + 1)).toBe(false);
+      recordMuseDeltaSuccess(acctKey);
+      expect(isMuseDeltaCooldownActive(acctKey, 1_000_200)).toBe(false);
+
+      // End-to-end: stall 2 delta turns -> 3rd turn recovers 1x -> 4th turn bypasses delta completely
+      let pageSeq = 0;
+      let deltaStallHits = 0;
+      const makeDeltaRecoveryPage = (tabId) => {
+        let currentUrl = "https://muse.ai/thread/new";
+        let turnInThread = 0;
+        let isStalledSend = false;
+        const page = {
+          isClosed: () => false,
+          url: () => currentUrl,
+          on: () => {},
+          off: () => {},
+          context: () => ({ addCookies: vi.fn(async () => {}), cookies: vi.fn(async () => []) }),
+          keyboard: { press: vi.fn(async () => {}) },
+          goto: vi.fn(async (target) => {
+            currentUrl = String(target || "https://muse.ai/thread/new");
+            if (currentUrl === "https://muse.ai/thread/new") {
+              turnInThread = 0;
+              isStalledSend = false;
+            }
+          }),
+          close: vi.fn(async () => {}),
+          evaluate: async (script) => {
+            const src = String(script || "");
+            if (src === dom.PAGE_STATE) {
+              return { ready: true, hasInput: true, path: "/thread/x", href: currentUrl, head: "" };
+            }
+            if (src.includes("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')")) {
+              const m = /setter\.call\(ta,\s*("(?:\\.|[^"\\])*")\)/.exec(src);
+              const val = m ? JSON.parse(m[1]) : "";
+              if (val) {
+                turnInThread += 1;
+                if (currentUrl === "https://muse.ai/thread/new") {
+                  currentUrl = `https://muse.ai/thread/t_full_rec_${tabId}`;
+                  isStalledSend = false;
+                } else {
+                  isStalledSend = true;
+                  deltaStallHits += 1;
+                }
+              }
+              return { ok: true, len: val.length };
+            }
+            if (src === dom.COMPOSER_STATE) {
+              return { hasInput: true, value: "", generating: false };
+            }
+            if (src === dom.CLICK_SEND) return "clicked";
+            if (src.includes("window.__9rMuseNodeIds")) {
+              if (isStalledSend) {
+                return {
+                  agentCount: 1,
+                  userCount: 1,
+                  lastText: `Clean full reply (${tabId})`,
+                  replyKeys: [`attr:${tabId}_1`],
+                  replyVersions: [`attr:${tabId}_1:1`],
+                  generating: false,
+                  tail: "Connecting...",
+                  tailOutside: "Connecting...",
+                };
+              }
+              return {
+                agentCount: turnInThread,
+                userCount: turnInThread,
+                lastText: `Clean full reply (${tabId})`,
+                replyKeys: [`attr:${tabId}_${turnInThread}`],
+                replyVersions: [`attr:${tabId}_${turnInThread}:1`],
+                generating: false,
+                tail: "",
+                tailOutside: "",
+              };
+            }
+            return {};
+          },
+        };
+        return page;
+      };
+
+      mockAcquireBrowserContext.mockResolvedValue({
+        id: "headless:muse-web:deltacb",
+        context: {
+          addCookies: vi.fn(async () => {}),
+          cookies: vi.fn(async () => []),
+          newPage: vi.fn(async () => {
+            pageSeq += 1;
+            return makeDeltaRecoveryPage(`t${pageSeq}`);
+          }),
+          close: vi.fn(async () => {}),
+        },
+      });
+
+      const executor = new MuseWebExecutor();
+      const baseExec = {
+        model: "muse-chat",
+        stream: false,
+        credentials: baseCreds,
+        explicitSessionId: "sess-delta-cb",
+      };
+      const execBody = (msgs) => ({
+        messages: msgs,
+        _pollIntervalMs: 5,
+        _firstTokenTimeoutMs: 40,
+        _stallAfterMs: 30,
+        _threadUrlSettleMs: 0,
+      });
+
+      // Turn 1: full succeeds cleanly on page t1
+      const r1 = await executor.execute({ ...baseExec, body: execBody([{ role: "user", content: "Hi 1" }]) });
+      expect(r1.response.status).toBe(200);
+      await r1.response.json();
+
+      // Turn 2: delta stalls on t1 -> auto-recovers 1x to full on t2
+      const m2 = [
+        { role: "user", content: "Hi 1" },
+        { role: "assistant", content: "Clean full reply (t1)" },
+        { role: "user", content: "Hi 2" },
+      ];
+      const r2 = await executor.execute({ ...baseExec, body: execBody(m2) });
+      expect(r2.response.status).toBe(200);
+      expect(r2.response.headers.get("x-9router-muse-session-mode")).toBe("full");
+
+      // Turn 3: delta stalls 2nd time on t2 -> circuit breaker opens -> recovers on t3
+      const m3 = [...m2, { role: "assistant", content: "Clean full reply (t2)" }, { role: "user", content: "Hi 3" }];
+      const r3 = await executor.execute({ ...baseExec, body: execBody(m3) });
+      expect(r3.response.status).toBe(200);
+      expect(isMuseDeltaCooldownActive(acctKey)).toBe(true);
+      expect(deltaStallHits).toBe(2);
+
+      // Turn 4: MUST bypass delta completely (zero additional delta stall hits, stays on warm tab -> /thread/new)
+      const m4 = [...m3, { role: "assistant", content: "Clean full reply (t3)" }, { role: "user", content: "Hi 4" }];
+      const r4 = await executor.execute({ ...baseExec, body: execBody(m4) });
+      expect(r4.response.status).toBe(200);
+      expect(deltaStallHits).toBe(2);
+      expect(r4.response.headers.get("x-9router-muse-session-mode")).toBe("full");
     });
   });
 });

@@ -3,6 +3,11 @@
 // and isolated dispatcher mode (`isolated: true`) for the WebChannel long-poll GET.
 
 export const GEMINI_MAX_HEADER_SIZE = 256 * 1024;
+export const DEFAULT_SHARED_HEADERS_TIMEOUT_MS = 30_000;
+export const DEFAULT_SHARED_BODY_TIMEOUT_MS = 60_000;
+export const DEFAULT_ISOLATED_HEADERS_TIMEOUT_MS = 30_000;
+export const DEFAULT_ISOLATED_CLOSE_TIMEOUT_MS = 1500;
+export const ISOLATED_DISPATCHER = Symbol("geminiWebIsolatedDispatcher");
 
 const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519";
 const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 };
@@ -10,6 +15,19 @@ const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeou
 const sharedDirectDispatchers = new Map();
 const sharedProxyDispatchers = new Map();
 let customFetchForTests = null;
+
+async function destroyDispatcherQuietly(dispatcher) {
+  if (!dispatcher || typeof dispatcher !== "object") return;
+  try {
+    if (typeof dispatcher.destroy === "function") {
+      await dispatcher.destroy();
+    } else if (typeof dispatcher.close === "function") {
+      await dispatcher.close();
+    }
+  } catch {
+    /* ignore destroy/close errors */
+  }
+}
 
 export function setGeminiWebFetchForTests(fn) {
   customFetchForTests = fn;
@@ -100,7 +118,12 @@ export function resolveEffectiveProxyUrl(targetUrl, proxyOptions = null) {
 export async function createGeminiDispatcher(
   targetUrl,
   proxyOptions = null,
-  { isolated = false, insecure = false } = {}
+  {
+    isolated = false,
+    insecure = false,
+    headersTimeout = undefined,
+    bodyTimeout = undefined,
+  } = {}
 ) {
   const { Agent, ProxyAgent } = await import("undici");
   const proxyUrl = resolveEffectiveProxyUrl(targetUrl, proxyOptions);
@@ -118,8 +141,8 @@ export async function createGeminiDispatcher(
         maxHeaderSize: GEMINI_MAX_HEADER_SIZE,
         connections: 1,
         pipelining: 0,
-        bodyTimeout: 0,
-        headersTimeout: 120_000,
+        bodyTimeout: bodyTimeout ?? 0,
+        headersTimeout: headersTimeout ?? DEFAULT_ISOLATED_HEADERS_TIMEOUT_MS,
         connect: EYEBALLS_CONNECT,
         requestTls: {
           ecdhCurve: TLS_ECDH_CURVE,
@@ -139,6 +162,10 @@ export async function createGeminiDispatcher(
         new ProxyAgent({
           uri: proxyUrl,
           maxHeaderSize: GEMINI_MAX_HEADER_SIZE,
+          keepAliveTimeout: 4000,
+          keepAliveMaxTimeout: 4000,
+          headersTimeout: headersTimeout ?? DEFAULT_SHARED_HEADERS_TIMEOUT_MS,
+          bodyTimeout: bodyTimeout ?? DEFAULT_SHARED_BODY_TIMEOUT_MS,
           connect: EYEBALLS_CONNECT,
           requestTls: {
             ecdhCurve: TLS_ECDH_CURVE,
@@ -164,8 +191,8 @@ export async function createGeminiDispatcher(
       maxHeaderSize: GEMINI_MAX_HEADER_SIZE,
       connections: 1,
       pipelining: 0,
-      bodyTimeout: 0,
-      headersTimeout: 120_000,
+      bodyTimeout: bodyTimeout ?? 0,
+      headersTimeout: headersTimeout ?? DEFAULT_ISOLATED_HEADERS_TIMEOUT_MS,
       connect: connectOpts,
     });
   }
@@ -176,6 +203,10 @@ export async function createGeminiDispatcher(
       key,
       new Agent({
         maxHeaderSize: GEMINI_MAX_HEADER_SIZE,
+        keepAliveTimeout: 4000,
+        keepAliveMaxTimeout: 4000,
+        headersTimeout: headersTimeout ?? DEFAULT_SHARED_HEADERS_TIMEOUT_MS,
+        bodyTimeout: bodyTimeout ?? DEFAULT_SHARED_BODY_TIMEOUT_MS,
         connect: connectOpts,
       })
     );
@@ -184,16 +215,47 @@ export async function createGeminiDispatcher(
 }
 
 /**
- * Close the isolated dispatcher attached to a response, if any.
+ * Cancel the response stream (if unread/open) and forcibly destroy any attached
+ * isolated dispatcher, bounded by `timeoutMs` so socket teardown never stalls.
  */
-export async function closeIsolatedResponse(response) {
-  const dispatcher = response?._isolatedDispatcher;
-  if (dispatcher && typeof dispatcher.close === "function") {
+export async function closeIsolatedResponse(
+  response,
+  { timeoutMs = DEFAULT_ISOLATED_CLOSE_TIMEOUT_MS } = {}
+) {
+  if (!response || typeof response !== "object") return;
+  const dispatcher = response[ISOLATED_DISPATCHER] || response._isolatedDispatcher || null;
+  if (ISOLATED_DISPATCHER in response) delete response[ISOLATED_DISPATCHER];
+  if ("_isolatedDispatcher" in response) delete response._isolatedDispatcher;
+
+  const cancelBody = () => {
     try {
-      await dispatcher.close();
+      const cancelFn = response?.body?.cancel;
+      if (typeof cancelFn === "function") {
+        return Promise.resolve(cancelFn.call(response.body)).catch(() => {});
+      }
     } catch {
-      /* ignore close errors */
+      /* ignore cancel errors */
     }
+    return Promise.resolve();
+  };
+
+  const teardownPromise = Promise.allSettled([
+    cancelBody(),
+    destroyDispatcherQuietly(dispatcher),
+  ]);
+
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_ISOLATED_CLOSE_TIMEOUT_MS;
+  let timer = null;
+  try {
+    await Promise.race([
+      teardownPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, effectiveTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -204,7 +266,12 @@ export async function closeIsolatedResponse(response) {
  */
 export async function geminiWebFetch(url, options = {}, proxyOptions = null) {
   const targetUrl = typeof url === "string" ? url : url.toString();
-  const { isolated = false, ...fetchOptions } = options;
+  const {
+    isolated = false,
+    headersTimeout = undefined,
+    bodyTimeout = undefined,
+    ...fetchOptions
+  } = options;
 
   if (typeof customFetchForTests === "function") {
     return customFetchForTests(targetUrl, { ...fetchOptions, isolated, maxHeaderSize: GEMINI_MAX_HEADER_SIZE }, proxyOptions);
@@ -228,28 +295,40 @@ export async function geminiWebFetch(url, options = {}, proxyOptions = null) {
       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
       "x-relay-path": `${parsed.pathname}${parsed.search}`,
     };
-    const dispatcher = await createGeminiDispatcher(vercelRelayUrl, null, { isolated });
+    const dispatcher = await createGeminiDispatcher(vercelRelayUrl, null, {
+      isolated,
+      headersTimeout,
+      bodyTimeout,
+    });
     try {
       const res = await undiciFetch(vercelRelayUrl, { ...fetchOptions, headers: relayHeaders, dispatcher });
-      if (isolated) res._isolatedDispatcher = dispatcher;
+      if (isolated && res && typeof res === "object") {
+        res[ISOLATED_DISPATCHER] = dispatcher;
+        res._isolatedDispatcher = dispatcher;
+      }
       return res;
     } catch (err) {
-      if (isolated) await dispatcher.close?.().catch(() => {});
+      if (isolated) await destroyDispatcherQuietly(dispatcher);
       throw err;
     }
   }
 
   let dispatcher = null;
   try {
-    dispatcher = await createGeminiDispatcher(targetUrl, proxyOptions, { isolated });
+    dispatcher = await createGeminiDispatcher(targetUrl, proxyOptions, {
+      isolated,
+      headersTimeout,
+      bodyTimeout,
+    });
     const res = await undiciFetch(targetUrl, { ...fetchOptions, dispatcher });
-    if (isolated) {
+    if (isolated && res && typeof res === "object") {
+      res[ISOLATED_DISPATCHER] = dispatcher;
       res._isolatedDispatcher = dispatcher;
     }
     return res;
   } catch (err) {
     if (isolated && dispatcher) {
-      await dispatcher.close?.().catch(() => {});
+      await destroyDispatcherQuietly(dispatcher);
     }
     if (proxyOptions?.strictProxy === true) {
       throw new Error(`[GeminiHttpClient] Proxy request failed (strictProxy=true): ${err.message}`);

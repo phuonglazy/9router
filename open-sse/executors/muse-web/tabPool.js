@@ -11,13 +11,19 @@
 //    `onCookieRotated` when releasing a healthy tab.
 
 import { createHash } from "node:crypto";
-import { acquireBrowserContext, releaseBrowserContext } from "../../services/browserPool.js";
+import {
+  acquireBrowserContext,
+  pinBrowserContext,
+  releaseBrowserContext,
+  touchBrowserContext,
+} from "../../services/browserPool.js";
 import { resolveSystemChromeExecutable } from "../browserExecutableCheck.js";
 import * as dom from "./dom.js";
 import {
   cookieHeaderOf,
   extractMuseSessHash,
   isMuseThreadUrl,
+  MuseWebTimeoutError,
   NEW_THREAD_URL,
   renewSession,
   SITE,
@@ -38,11 +44,110 @@ export const ACCOUNT_LEASE_STALE_MS = 10 * 60 * 1000;
 const CLOSE_PAGE_TIMEOUT_MS = 10000;
 // How long a reused warm tab may spend waiting for its own composer to settle.
 export const COMPOSER_IDLE_TIMEOUT_MS = 30000;
-const sleepQuietly = (ms) =>
-  new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
+export const MUSE_DELTA_STALL_THRESHOLD = 2;
+export const MUSE_DELTA_COOLDOWN_MS = 10 * 60 * 1000;
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      signal?.removeEventListener?.("abort", done);
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
     t.unref?.();
+    signal?.addEventListener?.("abort", done, { once: true });
   });
+}
+
+export function withBoundedTimeout(
+  promiseOrFn,
+  timeoutMs = 10000,
+  message = "muse.ai operation timed out",
+  { signal = undefined, isEvalTimeout = false } = {}
+) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new DOMException("Request aborted", "AbortError")
+    );
+  }
+  let targetPromise;
+  try {
+    targetPromise = Promise.resolve(typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn);
+  } catch (syncErr) {
+    return Promise.reject(syncErr);
+  }
+  // Prevent UnhandledPromiseRejection if the underlying Playwright call settles after timeout.
+  targetPromise.catch(() => {});
+
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (!hasTimeout && !signal) return targetPromise;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener?.("abort", onAbort);
+    };
+
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      finishReject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException("Request aborted", "AbortError")
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    if (hasTimeout) {
+      timer = setTimeout(() => {
+        const err = new MuseWebTimeoutError(message);
+        if (isEvalTimeout) err.isEvalTimeout = true;
+        finishReject(err);
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    targetPromise.then(finishResolve, finishReject);
+  });
+}
+
+export async function evaluateWithTimeout(
+  page,
+  script,
+  { timeoutMs = 10000, signal = undefined } = {}
+) {
+  if (!page || typeof page.evaluate !== "function") return null;
+  return await withBoundedTimeout(
+    () => page.evaluate(script),
+    timeoutMs,
+    `muse.ai page.evaluate timed out after ${timeoutMs}ms`,
+    { signal, isEvalTimeout: true }
+  );
+}
 
 export class MuseWebSavedThreadUnavailableError extends Error {
   constructor(message) {
@@ -63,6 +168,40 @@ export class MuseWebLeaseTimeoutError extends Error {
 const accountLocks = new Map();
 // accountKey -> { page, poolKey, lastCookieHeader, lastSessionRenewedAt, rateLimited, detachListeners, idleTimer }
 const warmTabs = new Map();
+// accountKey -> { consecutiveDeltaStalls: number, deltaCooldownUntil: number }
+const deltaHealthByAccount = new Map();
+
+export function isMuseDeltaCooldownActive(accountKey, now = Date.now()) {
+  const key = String(accountKey || "");
+  if (!key) return false;
+  const entry = deltaHealthByAccount.get(key);
+  return Boolean(entry && Number(entry.deltaCooldownUntil || 0) > now);
+}
+
+export function recordMuseDeltaStall(
+  accountKey,
+  now = Date.now(),
+  { threshold = MUSE_DELTA_STALL_THRESHOLD, cooldownMs = MUSE_DELTA_COOLDOWN_MS } = {}
+) {
+  const key = String(accountKey || "default");
+  const entry = deltaHealthByAccount.get(key) || { consecutiveDeltaStalls: 0, deltaCooldownUntil: 0 };
+  entry.consecutiveDeltaStalls += 1;
+  if (entry.consecutiveDeltaStalls >= threshold) {
+    entry.deltaCooldownUntil = now + cooldownMs;
+  }
+  deltaHealthByAccount.set(key, entry);
+  return {
+    consecutiveDeltaStalls: entry.consecutiveDeltaStalls,
+    deltaCooldownUntil: entry.deltaCooldownUntil,
+    cooldownActivated: entry.deltaCooldownUntil > now,
+  };
+}
+
+export function recordMuseDeltaSuccess(accountKey) {
+  const key = String(accountKey || "");
+  if (!key) return;
+  deltaHealthByAccount.delete(key);
+}
 
 export function resolveMuseAccountKey(connectionId, rawCookie) {
   if (connectionId && String(connectionId).trim()) {
@@ -229,11 +368,20 @@ function attachPageListeners(tab) {
       /* ignore listener errors */
     }
   };
+  const onBroken = () => {
+    tab.broken = true;
+  };
   page.on("response", onResponse);
+  page.on("crash", onBroken);
+  page.on("close", onBroken);
   tab.detachListeners = () => {
     try {
       page.off?.("response", onResponse);
       page.removeListener?.("response", onResponse);
+      page.off?.("crash", onBroken);
+      page.removeListener?.("crash", onBroken);
+      page.off?.("close", onBroken);
+      page.removeListener?.("close", onBroken);
     } catch {
       /* ignore */
     }
@@ -242,6 +390,8 @@ function attachPageListeners(tab) {
 
 async function closeTabQuietly(tab) {
   if (!tab) return;
+  tab.unpinContext?.();
+  tab.unpinContext = null;
   if (tab.idleTimer) {
     clearTimeout(tab.idleTimer);
     tab.idleTimer = null;
@@ -267,20 +417,34 @@ async function closeTabQuietly(tab) {
  * streams, and `sendPrompt` cannot click a missing Send — that is the silent
  * "turn 2 never sends" failure on a reused warm tab.
  */
+async function waitForSavedThreadHydration(page, signal) {
+  if (!page || typeof page.evaluate !== "function") return;
+  const checkScript = `(() => Boolean(document.querySelector(${JSON.stringify(dom.AGENT_BUBBLE)}) || document.querySelector(${JSON.stringify(dom.USER_BUBBLE)})))()`;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && !signal?.aborted) {
+    const hasBubbles = await evaluateWithTimeout(page, checkScript, { timeoutMs: 5000, signal }).catch(
+      () => null
+    );
+    // Mock pages return {} or null on unknown scripts; only keep polling when the real DOM returns `false`.
+    if (hasBubbles !== false) return;
+    await sleepAbortable(150, signal);
+  }
+}
+
 async function waitForComposerIdle(page, { timeoutMs = COMPOSER_IDLE_TIMEOUT_MS, signal, log } = {}) {
   const deadline = Date.now() + timeoutMs;
   let state = null;
   while (Date.now() < deadline) {
     if (signal?.aborted) return state;
     try {
-      state = (await page.evaluate(dom.COMPOSER_STATE)) || {};
+      state = (await evaluateWithTimeout(page, dom.COMPOSER_STATE, { timeoutMs: 5000, signal })) || {};
     } catch {
       state = null;
     }
     if (state === null) {
       // Transient evaluate failure (the SPA is mid-navigation): keep polling until
       // the deadline instead of returning early and skipping the idle wait entirely.
-      await sleepQuietly(150);
+      await sleepAbortable(150, signal);
       continue;
     }
     // Unknown page shape (no boolean hasInput): never block the turn.
@@ -291,11 +455,13 @@ async function waitForComposerIdle(page, { timeoutMs = COMPOSER_IDLE_TIMEOUT_MS,
       log?.debug?.("MUSE-WEB", "composer still generating; waiting before send");
     } else if (typeof state.value === "string" && state.value.trim()) {
       // Leftover draft from the previous turn would be prepended to our prompt.
-      await page.evaluate(dom.fillInputScript("")).catch(() => null);
+      await evaluateWithTimeout(page, dom.fillInputScript(""), { timeoutMs: 5000, signal }).catch(
+        () => null
+      );
     } else {
       return state;
     }
-    await sleepQuietly(150);
+    await sleepAbortable(150, signal);
   }
   return state;
 }
@@ -305,7 +471,11 @@ async function syncCookiesFromContext(tab, onCookieRotated) {
   try {
     const ctx = typeof tab.page.context === "function" ? tab.page.context() : null;
     if (!ctx || typeof ctx.cookies !== "function") return;
-    const browserCookies = await ctx.cookies([SITE]);
+    const browserCookies = await withBoundedTimeout(
+      () => ctx.cookies([SITE]),
+      5000,
+      "muse.ai context.cookies timed out"
+    );
     if (!Array.isArray(browserCookies) || browserCookies.length === 0) return;
 
     const pairs = [];
@@ -354,14 +524,20 @@ export async function acquireMuseTab({
       warm.idleTimer = null;
     }
 
-    if (!isPageClosed(warm.page)) {
+    const contextAlive =
+      !warm.poolKey ||
+      typeof touchBrowserContext !== "function" ||
+      touchBrowserContext(warm.poolKey);
+    if (!warm.broken && !isPageClosed(warm.page) && contextAlive) {
       try {
         warm.rateLimited = false;
         const now = Date.now();
         if (now - (warm.lastSessionRenewedAt || 0) >= WARM_SESSION_RENEW_INTERVAL_MS) {
           const renewed = await renewSession(warm.lastCookieHeader || rawCookie, {
-            wakeVm: false,
-            confirmVmRunning: false,
+            wakeVm: true,
+            wakeOnlyIfNotRunning: true,
+            confirmVmRunning: true,
+            confirmSeconds: 10,
             proxyOptions,
             onCookieRotated,
             signal,
@@ -370,7 +546,12 @@ export async function acquireMuseTab({
           warm.lastSessionRenewedAt = now;
           const ctx = typeof warm.page.context === "function" ? warm.page.context() : null;
           if (ctx && typeof ctx.addCookies === "function") {
-            await ctx.addCookies(toMuseCookies(renewed.cookieHeader, renewed.cookieExpires));
+            await withBoundedTimeout(
+              () => ctx.addCookies(toMuseCookies(renewed.cookieHeader, renewed.cookieExpires)),
+              5000,
+              "muse.ai warm addCookies timed out",
+              { signal }
+            );
           }
         }
 
@@ -381,11 +562,24 @@ export async function acquireMuseTab({
             normalizeUrlForMatch(currentUrl) === normalizeUrlForMatch(targetUrl));
 
         if (alreadyOnTarget) {
-          const state = (await warm.page.evaluate(dom.PAGE_STATE).catch(() => null)) || {};
-          if (state.ready || allowAnyMusePage) {
+          const state =
+            (await evaluateWithTimeout(warm.page, dom.PAGE_STATE, { timeoutMs: 5000, signal }).catch(
+              () => null
+            )) || {};
+          const headText = String(state.head || "");
+          const anyPageReady =
+            allowAnyMusePage &&
+            Boolean(state.href) &&
+            !headText.includes("Connecting...") &&
+            !dom.LOGIN_HINTS.some((hint) => headText.toLowerCase().includes(hint));
+          if (state.ready || anyPageReady) {
             if (!allowAnyMusePage) {
               await waitForComposerIdle(warm.page, { signal, log });
             }
+            warm.unpinContext =
+              warm.poolKey && typeof pinBrowserContext === "function"
+                ? pinBrowserContext(warm.poolKey)
+                : null;
             return { tab: warm, reusedWarmTab: true, navigated: false };
           }
         }
@@ -409,7 +603,12 @@ export async function acquireMuseTab({
               `Saved Muse thread is no longer available (redirected to ${finalUrl || "unknown"})`
             );
           }
+          await waitForSavedThreadHydration(warm.page, signal);
         }
+        warm.unpinContext =
+          warm.poolKey && typeof pinBrowserContext === "function"
+            ? pinBrowserContext(warm.poolKey)
+            : null;
         return { tab: warm, reusedWarmTab: true, navigated: true };
       } catch (err) {
         await closeTabQuietly(warm);
@@ -443,7 +642,12 @@ export async function acquireMuseTab({
   });
 
   try {
-    await pooled.context.addCookies(toMuseCookies(session.cookieHeader, session.cookieExpires));
+    await withBoundedTimeout(
+      () => pooled.context.addCookies(toMuseCookies(session.cookieHeader, session.cookieExpires)),
+      5000,
+      "muse.ai addCookies timed out",
+      { signal }
+    );
   } catch {
     await releaseBrowserContext(poolKey);
     pooled = await acquireBrowserContext(poolKey, {
@@ -453,7 +657,12 @@ export async function acquireMuseTab({
     });
   }
 
-  const page = await pooled.context.newPage();
+  const page = await withBoundedTimeout(
+    () => pooled.context.newPage(),
+    15000,
+    "muse.ai newPage timed out",
+    { signal }
+  );
   const tab = {
     accountKey: key,
     poolKey,
@@ -461,10 +670,14 @@ export async function acquireMuseTab({
     lastCookieHeader: session.cookieHeader,
     lastSessionRenewedAt: Date.now(),
     rateLimited: false,
+    broken: false,
+    unpinContext: null,
     detachListeners: null,
     idleTimer: null,
   };
   attachPageListeners(tab);
+  tab.unpinContext =
+    poolKey && typeof pinBrowserContext === "function" ? pinBrowserContext(poolKey) : null;
 
   try {
     await page.goto(targetUrl, {
@@ -484,6 +697,7 @@ export async function acquireMuseTab({
           `Saved Muse thread is no longer available (redirected to ${finalUrl || "unknown"})`
         );
       }
+      await waitForSavedThreadHydration(page, signal);
     }
     return { tab, reusedWarmTab: false, navigated: true };
   } catch (err) {
@@ -502,9 +716,11 @@ export async function releaseMuseTab(
   { reusable = true, onCookieRotated = null, idleTtlMs = WARM_TAB_IDLE_TTL_MS } = {}
 ) {
   if (!tab) return;
+  tab.unpinContext?.();
+  tab.unpinContext = null;
   const key = String(accountKey || tab.accountKey || "default");
 
-  if (!reusable || tab.rateLimited || isPageClosed(tab.page)) {
+  if (!reusable || tab.broken || tab.rateLimited || isPageClosed(tab.page)) {
     await closeTabQuietly(tab);
     return;
   }
@@ -517,6 +733,9 @@ export async function releaseMuseTab(
     await closeTabQuietly(prev);
   }
 
+  if (tab.poolKey && typeof touchBrowserContext === "function") {
+    touchBrowserContext(tab.poolKey);
+  }
   tab.rateLimited = false;
   tab.idleTimer = setTimeout(() => {
     if (warmTabs.get(key) === tab) {
@@ -528,10 +747,21 @@ export async function releaseMuseTab(
   warmTabs.set(key, tab);
 }
 
+export function isThreadOpenInWarmTab(accountKey, sessionId) {
+  const cleanAccount = String(accountKey || "");
+  const cleanSession = typeof sessionId === "string" ? sessionId.trim().toLowerCase() : "";
+  if (!cleanAccount || !cleanSession) return false;
+  const warm = warmTabs.get(cleanAccount);
+  if (!warm || warm.broken || isPageClosed(warm.page)) return false;
+  const url = typeof warm.page?.url === "function" ? String(warm.page.url()).toLowerCase() : "";
+  return url.includes(cleanSession);
+}
+
 export async function resetMuseTabPoolForTests() {
   for (const [key, tab] of warmTabs.entries()) {
     warmTabs.delete(key);
     await closeTabQuietly(tab);
   }
   accountLocks.clear();
+  deltaHealthByAccount.clear();
 }

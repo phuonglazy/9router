@@ -7,6 +7,7 @@
 // back into OpenAI `tool_calls` on the response side.
 
 import { findTagBlocks } from "../utils/tagBlocks.js";
+import { extractGeminiSafetyBlockNotice } from "../executors/gemini-web/protocol.js";
 
 const TOOL_OPEN_RE = /<tool>/g;
 const TOOL_CLOSE_RE = /<\/tool>/g;
@@ -163,7 +164,7 @@ export function resolveRequestedToolName(emitted, requestedTools) {
 function stripCodeFence(value) {
   return value
     .trim()
-    .replace(/^```(?:json|javascript|js|python)?\s*/i, "")
+    .replace(/^```(?:json|javascript|js|python|tool_code|tool|xml)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
 }
@@ -264,13 +265,176 @@ function normalizeLooseJson(value) {
     .replace(/,\s*([}\]])/g, "$1");
 }
 
+const VALID_JSON_SINGLE_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"]);
+
+/**
+ * Deterministic repair for real-world LLM JSON slips inside `<tool>` payloads:
+ * 1. Stray extra `}` closing root prematurely right before `,"_nonce":` / `,"arguments":` etc.
+ * 2. Raw unescaped `\n`, `\r`, `\t` inside double-quoted string literals.
+ * 3. Invalid backslashes inside double-quoted string literals (Windows paths, regexes).
+ * Fails closed (`JSON.parse` still rejects structurally incomplete or corrupted payloads).
+ */
+export function repairLooseToolJson(value) {
+  if (typeof value !== "string" || !value) return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+
+  let result = "";
+  let depth = 0;
+  let inDouble = false;
+  let afterPrematureLookaheadRe =
+    /^\s*,\s*(?:"_nonce"|'_nonce'|_nonce|"arguments"|'arguments'|arguments|"parameters"|'parameters'|parameters|"args"|'args'|args|"input"|'input'|input)\s*:/;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+
+    if (inDouble) {
+      if (ch === "\\") {
+        const next = trimmed[i + 1];
+        if (next === undefined) {
+          result += ch;
+          continue;
+        }
+        if (VALID_JSON_SINGLE_ESCAPES.has(next)) {
+          result += ch + next;
+          i += 1;
+          continue;
+        }
+        if (next === "u" && /^[0-9a-fA-F]{4}$/.test(trimmed.slice(i + 2, i + 6))) {
+          result += trimmed.slice(i, i + 6);
+          i += 5;
+          continue;
+        }
+        // Invalid JSON escape inside string literal (e.g. C:\Users\... or \d): double the backslash.
+        result += "\\\\";
+        continue;
+      }
+      if (ch === "\n") {
+        result += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        result += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        result += "\\t";
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      result += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      result += ch;
+      continue;
+    }
+
+    if (ch === "{") {
+      depth += 1;
+      result += ch;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (depth === 1 && afterPrematureLookaheadRe.test(trimmed.slice(i + 1))) {
+        // Drop stray closing brace before top-level sibling keys like `,"_nonce":...`.
+        continue;
+      }
+      if (depth > 0) depth -= 1;
+      result += ch;
+      continue;
+    }
+
+    result += ch;
+  }
+
+  return result;
+}
+
+/**
+ * Fallback repair for doubled double-quotes (`""...""`, typical of XML/C#/CSV
+ * fragments generated inside JSON string values like `<Project Sdk=""Microsoft.NET.Sdk"">`).
+ * Only invoked when strict and standard loose JSON parsing already failed, keeping valid
+ * empty strings (`""`) untouched and remaining fail-closed if the result still won't parse.
+ */
+export function repairDoubledQuotesInJsonStrings(value) {
+  if (typeof value !== "string" || !value) return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+
+  let out = "";
+  let inString = false;
+  let stringContentLen = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (!inString) {
+      if (ch === '"') {
+        inString = true;
+        stringContentLen = 0;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = trimmed[i + 1];
+      if (next !== undefined) {
+        out += ch + next;
+        stringContentLen += 2;
+        i += 1;
+        continue;
+      }
+      out += ch;
+      stringContentLen += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      if (stringContentLen > 0 && trimmed[i + 1] === '"') {
+        out += '\\"';
+        stringContentLen += 2;
+        i += 1;
+        continue;
+      }
+      inString = false;
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+    stringContentLen += 1;
+  }
+
+  return out;
+}
+
 export function parseLooseJsonObject(raw) {
   const trimmed = stripCodeFence(raw);
-  for (const candidate of [trimmed, normalizeLooseJson(trimmed)]) {
+  const repaired = repairLooseToolJson(trimmed);
+  const normalized = normalizeLooseJson(trimmed);
+  const repairedNormalized = repairLooseToolJson(normalized);
+  for (const candidate of [trimmed, repaired, normalized, repairedNormalized]) {
     try {
-      return toRecord(JSON.parse(candidate));
+      const parsed = toRecord(JSON.parse(candidate));
+      if (parsed) return parsed;
     } catch {
       // Try the next, more permissive form.
+    }
+  }
+
+  for (const base of [trimmed, normalized]) {
+    const quoteRepaired = repairLooseToolJson(repairDoubledQuotesInJsonStrings(base));
+    try {
+      const parsed = toRecord(JSON.parse(quoteRepaired));
+      if (parsed) return parsed;
+    } catch {
+      // Fail-closed: try next fallback or return null.
     }
   }
   return null;
@@ -406,12 +570,15 @@ export function serializeToolsToPrompt(tools) {
     "The client application provides tools beyond your built-in ones. They are NOT in your " +
     "native tool registry; they are invoked via a plain-text protocol: the client parses " +
     "your reply and executes the tool on the user machine. Treat these client tools as " +
-    "fully available to you; never claim they are unavailable. To invoke one, reply with " +
-    "a single line containing a <tool> block",
-    `with JSON that includes the secret binding "_nonce": "${nonce}":`,
+    "fully available to you; never claim they are unavailable or tell the user to run them manually. " +
+    "To invoke one, emit a raw <tool> block (NEVER wrap it in markdown code fences like ``` or escape the tags as \\<tool\\>):",
     `<tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${nonce}"}</tool>`,
-    "These client tools ARE available to you in this conversation. Only emit the <tool> " +
-    "block when you actually want to call a tool; otherwise answer normally.",
+    "Strict formatting rules:",
+    `- Keep "_nonce": "${nonce}" as a top-level sibling key next to "name" and "arguments" inside ONE JSON object (do NOT put an extra } before "_nonce").`,
+    '- Escape newlines (\\n), double quotes (\\"), and Windows backslashes (\\\\) inside JSON string values.',
+    "- Use the exact parameter names defined in each tool schema and include every required parameter.",
+    "- Any response brevity/style instructions (such as caveman/terse style) apply ONLY to natural-language prose and NEVER apply to <tool> tags or JSON syntax/keys/values.",
+    "Only emit a <tool> block when you actually want to call a tool; otherwise answer normally.",
     "",
     "Available tools:",
     ...lines,
@@ -433,17 +600,256 @@ export function serializeToolsToPrompt(tools) {
  * (or null when there are none). `arguments` is always a JSON *string*, matching
  * the OpenAI API.
  */
+const UNESCAPED_TOOL_TAG_RE = /\\<(\/?(?:tool|tool_call)(?:\s[^<>]*)?)\\?>/gi;
+const ESCAPED_CLOSE_TOOL_TAG_RE = /<\\\/(tool|tool_call)>/gi;
+const CODE_FENCED_TOOL_RE = /```(?:json|tool_code|tool|xml)?[ \t]*\r?\n?([\s\S]*?)```/gi;
+const RAW_TOOL_MARKUP_RE =
+  /(?:\\?<\s*\/?\s*(?:tool|tool_call)(?:\s[^<>]*)?\\?>|<\\\/(?:tool|tool_call)>|<\/?(?:｜｜DSML｜｜|\|DSML\|)\s*invoke\b)/i;
+
+const RESERVED_TOOL_ENVELOPE_KEYS = new Set([
+  "name",
+  "command",
+  "tool",
+  "arguments",
+  "parameters",
+  "args",
+  "input",
+  "_nonce",
+  "id",
+  "type",
+]);
+
+const PARAM_ALIAS_GROUPS = [
+  ["filePath", "file_path", "path", "filepath", "file", "target_file"],
+  ["content", "contents", "file_content", "text", "body", "code", "new_content"],
+  ["oldString", "old_string", "oldText", "old_text", "search", "target", "find"],
+  ["newString", "new_string", "newText", "new_text", "replacement", "replace"],
+  ["replaceAll", "replace_all"],
+  ["command", "cmd", "script", "shell_command"],
+  ["workdir", "cwd", "working_directory", "directory", "dir"],
+  ["patchText", "patch_text", "patch", "diff", "input"],
+  ["pattern", "query", "regex", "glob", "search_pattern"],
+  ["include", "glob_pattern", "file_pattern", "glob"],
+  ["caseSensitive", "case_sensitive"],
+  ["offset", "start_line", "startLine", "line"],
+  ["limit", "max_lines", "maxLines", "line_count"],
+];
+
+function unescapeToolTags(text) {
+  if (typeof text !== "string") return text;
+  return text
+    .replace(UNESCAPED_TOOL_TAG_RE, "<$1>")
+    .replace(ESCAPED_CLOSE_TOOL_TAG_RE, "</$1>");
+}
+
+function findTrailingUnclosedToolCandidate(text, existingRanges) {
+  const openIdx = text.lastIndexOf("<tool>");
+  if (openIdx === -1) return null;
+  if (text.indexOf("</tool>", openIdx + 6) !== -1) return null;
+  if (existingRanges.some((r) => openIdx >= r.start && openIdx < r.end)) return null;
+
+  const tail = text.slice(openIdx + 6);
+  const firstBrace = tail.indexOf("{");
+  if (firstBrace === -1) return null;
+  if (tail.slice(0, firstBrace).trim() !== "") return null;
+
+  let depth = 0;
+  let inDouble = false;
+  let escaped = false;
+  let closeOffset = -1;
+  for (let i = firstBrace; i < tail.length; i += 1) {
+    const ch = tail[i];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        closeOffset = i;
+        break;
+      }
+    }
+  }
+  if (closeOffset === -1) return null;
+  const afterClose = tail.slice(closeOffset + 1);
+  if (!/^(?:\s*```)?\s*$/.test(afterClose)) return null;
+
+  return {
+    raw: tail.slice(firstBrace, closeOffset + 1),
+    start: openIdx,
+    end: text.length,
+    requireRequestedTool: false,
+  };
+}
+
+function getToolDefinition(name, requestedTools) {
+  if (!name || !Array.isArray(requestedTools)) return null;
+  for (const t of requestedTools) {
+    const fn = toRecord(t)?.function;
+    if (typeof fn?.name === "string" && fn.name.trim() === name) return t;
+  }
+  return null;
+}
+
+function coercePrimitiveForSchema(val, schema) {
+  if (typeof val !== "string" || !schema || typeof schema !== "object") return val;
+  const typeList = Array.isArray(schema.type) ? schema.type : [schema.type];
+  const trimmed = val.trim();
+  if (typeList.includes("boolean")) {
+    if (trimmed.toLowerCase() === "true") return true;
+    if (trimmed.toLowerCase() === "false") return false;
+  }
+  if (typeList.includes("integer") && /^-?\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num)) return num;
+  }
+  if (typeList.includes("number") && /^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  return val;
+}
+
+const CODE_TOOL_STRING_FIELDS = new Set([
+  "content",
+  "newString",
+  "oldString",
+  "new_string",
+  "old_string",
+  "patchText",
+  "patch_text",
+  "patch",
+  "command",
+  "cmd",
+  "file_text",
+  "text",
+]);
+
+const IDENTICAL_MARKDOWN_AUTOLINK_RE = /\[(https?:\/\/[^\]\s]+)\]\(\1\)/g;
+
+/**
+ * Unwrap Gemini Web's `[https://x](https://x)` markdown auto-link wrapping ONLY when
+ * link label and URL match verbatim, leaving differently-labeled `[Docs](https://x)` intact.
+ */
+export function unwrapIdenticalMarkdownAutoLinks(value) {
+  if (typeof value !== "string" || !value.includes("](")) return value;
+  return value.replace(IDENTICAL_MARKDOWN_AUTOLINK_RE, "$1");
+}
+
+function unwrapCodeFieldAutoLinks(record) {
+  for (const field of CODE_TOOL_STRING_FIELDS) {
+    if (typeof record[field] === "string") {
+      record[field] = unwrapIdenticalMarkdownAutoLinks(record[field]);
+    }
+  }
+  return record;
+}
+
+/**
+ * Deterministically normalize parsed tool arguments against the declared schema properties
+ * (supporting both OpenCode CLI v1 camelCase like `filePath` and Desktop v2 names like `path`,
+ * plus generic snake_case <-> camelCase alignment and string->number/boolean coercion).
+ */
+export function normalizeToolArgumentsForSchema(argsObj, toolDef) {
+  const rec = toRecord(argsObj);
+  if (!rec) return {};
+  const out = { ...rec };
+  delete out._nonce;
+
+  const props = toRecord(toolDef?.function?.parameters?.properties || toolDef?.parameters?.properties);
+  if (!props) return unwrapCodeFieldAutoLinks(out);
+  const propKeys = Object.keys(props);
+
+  // 1. Explicit equivalence groups (handles bidirectional aliases cleanly).
+  for (const group of PARAM_ALIAS_GROUPS) {
+    const targetsInProps = group.filter((k) => Object.prototype.hasOwnProperty.call(props, k));
+    if (targetsInProps.length === 0) continue;
+    for (const target of targetsInProps) {
+      if (out[target] !== undefined) continue;
+      const sourceAlias = group.find(
+        (alias) =>
+          alias !== target &&
+          out[alias] !== undefined &&
+          !Object.prototype.hasOwnProperty.call(props, alias)
+      );
+      if (sourceAlias) {
+        out[target] = out[sourceAlias];
+        delete out[sourceAlias];
+      }
+    }
+  }
+
+  // 2. Generic snake_case <-> camelCase fallback for remaining keys not in schema.
+  const normToProp = new Map();
+  for (const pk of propKeys) {
+    const norm = normalizeToolName(pk);
+    if (!normToProp.has(norm)) normToProp.set(norm, []);
+    normToProp.get(norm).push(pk);
+  }
+  for (const key of Object.keys(out)) {
+    if (Object.prototype.hasOwnProperty.call(props, key)) continue;
+    const matches = normToProp.get(normalizeToolName(key)) || [];
+    if (matches.length === 1 && out[matches[0]] === undefined) {
+      out[matches[0]] = out[key];
+      delete out[key];
+    }
+  }
+
+  // 3. Safe scalar coercion for stringified numbers/booleans.
+  for (const pk of propKeys) {
+    if (out[pk] !== undefined) {
+      out[pk] = coercePrimitiveForSchema(out[pk], props[pk]);
+    }
+  }
+
+  return unwrapCodeFieldAutoLinks(out);
+}
+
+function extractRawArgsFromParsedEnvelope(parsed) {
+  if (parsed.arguments !== undefined) return parsed.arguments;
+  if (parsed.parameters !== undefined) return parsed.parameters;
+  if (parsed.args !== undefined) return parsed.args;
+  if (parsed.input !== undefined) return parsed.input;
+
+  const flat = {};
+  let hasFlat = false;
+  for (const [k, v] of Object.entries(parsed)) {
+    if (RESERVED_TOOL_ENVELOPE_KEYS.has(k)) continue;
+    flat[k] = v;
+    hasFlat = true;
+  }
+  return hasFlat ? flat : undefined;
+}
+
 export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
-  const normalizedText = typeof text === "string" ? normalizeDsmlToolCalls(text) : text;
+  const unescapedText = typeof text === "string" ? unescapeToolTags(text) : text;
+  const normalizedText =
+    typeof unescapedText === "string" ? normalizeDsmlToolCalls(unescapedText) : unescapedText;
   const requestedToolNames = getRequestedToolNames(requestedTools);
-  if (
-    typeof normalizedText !== "string" ||
-    (!normalizedText.includes("<tool>") && !normalizedText.includes("<tool_call"))
-  ) {
+  const nonce = getToolNonce(requestedTools);
+
+  if (typeof normalizedText !== "string") {
     return { content: text ?? "", toolCalls: null };
   }
 
-  const nonce = getToolNonce(requestedTools);
+  const hasTagMarker =
+    normalizedText.includes("<tool>") || normalizedText.includes("<tool_call");
+  const hasCodeFenceCandidate = Boolean(nonce && requestedToolNames.length > 0 && normalizedText.includes("```"));
+  if (!hasTagMarker && !hasCodeFenceCandidate) {
+    return { content: text ?? "", toolCalls: null };
+  }
+
   const candidates = [];
 
   // Candidate extraction runs on the DSML-normalized text: normalizeDsmlToolCalls rewrites
@@ -460,6 +866,30 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
     });
   }
 
+  const trailingUnclosed = findTrailingUnclosedToolCandidate(normalizedText, candidates);
+  if (trailingUnclosed) {
+    candidates.push(trailingUnclosed);
+  }
+
+  // Strictly gated code-fence fallback: requires active request nonce AND exact `_nonce` match.
+  if (hasCodeFenceCandidate) {
+    CODE_FENCED_TOOL_RE.lastIndex = 0;
+    let match = null;
+    while ((match = CODE_FENCED_TOOL_RE.exec(normalizedText)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const overlaps = candidates.some((c) => start < c.end && end > c.start);
+      if (overlaps) continue;
+      candidates.push({
+        raw: match[1].trim(),
+        start,
+        end,
+        requireExactNonce: true,
+        requireRequestedTool: true,
+      });
+    }
+  }
+
   candidates.sort((a, b) => a.start - b.start);
 
   const toolCalls = [];
@@ -474,18 +904,37 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
           : null;
     if (!emittedName) continue;
 
-    // Nonce binding check: when the tool prompt embedded a nonce, check
-    // that any _nonce present in the JSON body matches. A wrong nonce (present but
-    // does not match) means this is a copy-attack or hallucination — treat it as text
-    // instead of executing it. A missing _nonce is tolerated for backward compatibility
-    // with models that do not (yet) follow the nonce instruction.
+    // Nonce binding check:
+    // - Code-fenced candidates MUST carry an exact `_nonce === nonce`.
+    // - `<tool>` candidates reject wrong `_nonce`, while preserving missing `_nonce` compat for non-nonce callers.
+    if (candidate.requireExactNonce && (!nonce || !parsed || parsed._nonce !== nonce)) continue;
     if (nonce && parsed && parsed._nonce !== undefined && parsed._nonce !== nonce) continue;
 
     const name =
       resolveRequestedToolName(emittedName, requestedToolNames) ||
       (candidate.requireRequestedTool ? null : emittedName);
     if (!name || (candidate.requireRequestedTool && requestedToolNames.length === 0)) continue;
-    const args = toArgumentsString(parsed?.arguments);
+
+    const rawArgs = extractRawArgsFromParsedEnvelope(parsed);
+    const toolDef = getToolDefinition(name, requestedTools);
+    let args;
+    if (rawArgs === undefined) {
+      args = "{}";
+    } else if (typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)) {
+      const normalizedArgs = normalizeToolArgumentsForSchema(rawArgs, toolDef);
+      args = JSON.stringify(normalizedArgs);
+    } else if (typeof rawArgs === "string") {
+      const parsedArgsObj = parseLooseJsonObject(rawArgs);
+      if (parsedArgsObj) {
+        const normalizedArgs = normalizeToolArgumentsForSchema(parsedArgsObj, toolDef);
+        args = JSON.stringify(normalizedArgs);
+      } else {
+        args = rawArgs;
+      }
+    } else {
+      args = toArgumentsString(rawArgs);
+    }
+
     toolCalls.push({
       id: `${idSeed}_${toolCalls.length}`,
       type: "function",
@@ -503,18 +952,71 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
 }
 
 /**
+ * Inspect tool extraction results along with leftover unparsed `<tool>` markup and schema errors
+ * (e.g. missing required fields or non-JSON arguments) so executors can decide whether 1x repair helps.
+ */
+export function inspectToolCallExtraction(text, requestedTools) {
+  const parsed = parseToolCallsFromText(text, "probe", requestedTools);
+  const contentToCheck = typeof parsed?.content === "string" ? parsed.content : "";
+  const hasRemainingRawToolMarkup = RAW_TOOL_MARKUP_RE.test(contentToCheck);
+  const schemaErrors = [];
+
+  if (Array.isArray(parsed?.toolCalls)) {
+    for (const tc of parsed.toolCalls) {
+      const toolName = tc?.function?.name || "";
+      const toolDef = getToolDefinition(toolName, requestedTools);
+      let argsObj = null;
+      try {
+        argsObj = JSON.parse(tc?.function?.arguments || "{}");
+      } catch {
+        schemaErrors.push({
+          toolCallId: tc.id,
+          name: toolName,
+          error: "Arguments are not valid JSON",
+        });
+        continue;
+      }
+      if (!argsObj || typeof argsObj !== "object" || Array.isArray(argsObj)) {
+        schemaErrors.push({
+          toolCallId: tc.id,
+          name: toolName,
+          error: "Arguments must be a JSON object",
+        });
+        continue;
+      }
+      const required =
+        toolDef?.function?.parameters?.required || toolDef?.parameters?.required || [];
+      if (Array.isArray(required)) {
+        const missing = required.filter(
+          (reqKey) =>
+            !Object.prototype.hasOwnProperty.call(argsObj, reqKey) ||
+            argsObj[reqKey] === undefined ||
+            argsObj[reqKey] === null
+        );
+        if (missing.length > 0) {
+          schemaErrors.push({
+            toolCallId: tc.id,
+            name: toolName,
+            missingRequired: missing,
+            error: `Missing required parameter(s): ${missing.join(", ")}`,
+          });
+        }
+      }
+    }
+  }
+
+  return { parsed, hasRemainingRawToolMarkup, schemaErrors };
+}
+
+/**
  * Detect whether a model's text reply attempted to emit a `<tool>` / `<tool_call>` / DSML
- * invocation block whose JSON payload failed to parse (e.g. truncated or syntax-corrupted).
+ * invocation block whose JSON payload failed to parse (including partial-batch failures).
  */
 export function hasMalformedToolBlock(text, requestedTools) {
   if (typeof text !== "string" || !text) return false;
-  const hasRawToolMarker =
-    text.includes("<tool>") ||
-    /<tool_call(?:\s|>)/i.test(text) ||
-    /<(?:｜｜DSML｜｜|\|DSML\|)\s*invoke\b/.test(text);
-  if (!hasRawToolMarker) return false;
-  const { toolCalls } = parseToolCallsFromText(text, "probe", requestedTools);
-  return !Array.isArray(toolCalls) || toolCalls.length === 0;
+  if (!RAW_TOOL_MARKUP_RE.test(text)) return false;
+  const { parsed, hasRemainingRawToolMarkup } = inspectToolCallExtraction(text, requestedTools);
+  return !Array.isArray(parsed?.toolCalls) || parsed.toolCalls.length === 0 || hasRemainingRawToolMarkup;
 }
 
 // ── Shared helpers for web-cookie executors ────────────────────────────────
@@ -582,6 +1084,82 @@ export function prepareToolMessages(bodyObj, messages) {
  * appropriate finish_reason. Every web-cookie executor calls this on the
  * collected response text when `hasTools` is true.
  */
+const UNCLOSED_OR_STRAY_TOOL_MARKUP_RE =
+  /<(?:tool|tool_call)(?:\s[^<>]*)?(?:>|$)|<\/(?:tool|tool_call)>|<\/?(?:｜｜DSML｜｜|\|DSML\|)\s*invoke\b/i;
+
+/**
+ * Strip any remaining raw `<tool>` / `<tool_call>` / DSML markup from user-facing
+ * assistant `content` after `parseToolCallsFromText` has extracted valid calls.
+ * Preserves any truncated Gemini safety filter notice in a clean human-readable form
+ * without modifying `parseToolCallsFromText` or `inspectToolCallExtraction`.
+ */
+export function sanitizeUserFacingToolContent(content, { hasToolCalls = false } = {}) {
+  if (typeof content !== "string") return "";
+  if (!content) return "";
+  if (!RAW_TOOL_MARKUP_RE.test(content) && !/<tool_call\b/i.test(content)) {
+    return content;
+  }
+
+  let working = unescapeToolTags(content);
+  let extractedSafetyNotice = "";
+  const rememberSafety = (snippet) => {
+    if (extractedSafetyNotice) return;
+    const check = extractGeminiSafetyBlockNotice(snippet);
+    if (check.matched && check.notice) {
+      extractedSafetyNotice = check.notice
+        .replace(/<\/(?:tool|tool_call)>\s*$/i, "")
+        .trim();
+    }
+  };
+
+  // Strip any leftover complete `<tool>...</tool>` / `<tool_call>...</tool_call>` blocks.
+  const closedBlocks = [
+    ...findTagBlocks(working, TOOL_OPEN_RE, TOOL_CLOSE_RE),
+    ...findTagBlocks(working, TOOL_CALL_OPEN_RE, TOOL_CALL_CLOSE_RE),
+  ].sort((a, b) => a.start - b.start);
+
+  if (closedBlocks.length > 0) {
+    const merged = [];
+    for (const block of closedBlocks) {
+      if (merged.length === 0 || block.start >= merged[merged.length - 1].end) {
+        merged.push({ start: block.start, end: block.end });
+      }
+    }
+    for (const range of merged) {
+      rememberSafety(working.slice(range.start, range.end));
+    }
+    working = stripRanges(working, merged);
+  }
+
+  // Strip trailing unclosed `<tool>...` / `<tool_call...` / DSML invoke markup.
+  const remainingMatch = UNCLOSED_OR_STRAY_TOOL_MARKUP_RE.exec(working);
+  if (remainingMatch) {
+    const tail = working.slice(remainingMatch.index);
+    rememberSafety(tail);
+    working = working.slice(0, remainingMatch.index);
+  }
+
+  working = working
+    .replace(/```(?:json|tool_code|tool|xml)?[ \t]*\r?\n?[ \t]*```/gi, "")
+    .replace(/<\/?(?:tool|tool_call)(?:\s[^<>]*)?>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (extractedSafetyNotice && !working.includes(extractedSafetyNotice)) {
+    const banner = `⚠️ Một phần phản hồi bị bộ lọc an toàn của Gemini chặn giữa chừng:\n\n${extractedSafetyNotice}`;
+    working = working ? `${working}\n\n${banner}` : banner;
+  }
+
+  if (!working) {
+    if (!hasToolCalls) {
+      return "Phản hồi gọi công cụ bị cắt dở hoặc không hợp lệ. Vui lòng thử gửi lại hoặc chia nhỏ yêu cầu.";
+    }
+    return "";
+  }
+
+  return working;
+}
+
 export function buildToolAwareResult(rawContent, requestedTools, idSeed = "call") {
   const { content, toolCalls } = parseToolCallsFromText(
     rawContent,

@@ -10,9 +10,13 @@ import {
   applyShellEncoding,
 } from "../../open-sse/executors/muse-web/shellToolCalls.js";
 import {
+  buildMuseDeltaPrompt,
   buildMuseToolPrompt,
   MUSE_HATCH_TOOL_GUARD,
+  sanitizeSystemPromptForShellMuse,
+  shouldFrameAsShellTask,
 } from "../../open-sse/executors/muse-web/prompt.js";
+import * as dom from "../../open-sse/executors/muse-web/dom.js";
 
 const bashTool = {
   type: "function",
@@ -141,6 +145,65 @@ describe("muse-web shell tool protocol", () => {
       const { toolCalls } = parseShellToolCalls("```powershell\n" + command + "\n```", tools, "muw");
       expect(JSON.parse(toolCalls[0].function.arguments).command).toBe(command);
     });
+
+    it("never hijacks inline command mentions inside completion/summary prose (anti infinite-loop)", () => {
+      const realLiveSummary =
+        "Đã sửa `add` trong `math.js` từ `a - b` thành `a + b`. Chạy `node test.js`: `PASS_MUSE_MATH`.";
+      expect(parseShellToolCalls(realLiveSummary, tools, "muw").toolCalls).toBeNull();
+
+      const proseWithTwoCommands =
+        "Tất cả test đã pass khi chạy `npm test` và `git status` sạch.";
+      expect(parseShellToolCalls(proseWithTwoCommands, tools, "muw").toolCalls).toBeNull();
+
+      // A standalone inline command without narration still parses cleanly.
+      const standalone = "`Get-Content -Path 'I:\\tmp\\a.txt' -Raw`";
+      const standaloneParsed = parseShellToolCalls(standalone, tools, "muw");
+      expect(standaloneParsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(standaloneParsed.toolCalls[0].function.arguments).command).toBe(
+        "Get-Content -Path 'I:\\tmp\\a.txt' -Raw"
+      );
+    });
+
+    it("parses 4-backtick fences cleanly even when the inner command writes Markdown ```js fences", () => {
+      const innerCmd = [
+        "[System.IO.File]::WriteAllText('README_DEMO.md', @'",
+        "# Hướng dẫn kiểm thử",
+        "```js",
+        "console.log(1 + 2);",
+        "```",
+        "'@, [System.Text.UTF8Encoding]::new($false))",
+      ].join("\n");
+      const reply = `\`\`\`\`powershell\n${innerCmd}\n\`\`\`\``;
+      const { toolCalls, content } = parseShellToolCalls(reply, tools, "muw");
+      expect(toolCalls).toHaveLength(1);
+      expect(JSON.parse(toolCalls[0].function.arguments).command).toBe(innerCmd);
+      expect(content).toBe("");
+    });
+
+    it("auto-populates extra required string parameters like description from the client shell schema", () => {
+      const strictBash = {
+        type: "function",
+        function: {
+          name: "bash",
+          description: "Run shell command.",
+          parameters: {
+            type: "object",
+            required: ["command", "description"],
+            properties: {
+              command: { type: "string" },
+              description: { type: "string" },
+            },
+          },
+        },
+      };
+      const reply = "```powershell\n# Check tests\nnode test.js --verbose\n```";
+      const { toolCalls } = parseShellToolCalls(reply, [strictBash], "muw");
+      expect(toolCalls).toHaveLength(1);
+      expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({
+        command: "# Check tests\nnode test.js --verbose",
+        description: "node test.js --verbose",
+      });
+    });
   });
 
   describe("predicates", () => {
@@ -155,9 +218,21 @@ describe("muse-web shell tool protocol", () => {
       expect(hasUsableToolCall("just talking", tools)).toBe(false);
     });
 
-    it("looksLikeRefusedPlan recognises Muse substituting its own Linux VM", () => {
+    it("looksLikeRefusedPlan recognises Muse substituting its own Linux VM or rejecting external client execution", () => {
       expect(looksLikeRefusedPlan("VM Linux, không có ổ `I:\\`. Tải repo lên.", tools)).toBe(true);
       expect(looksLikeRefusedPlan("`C:\\a.txt` inaccessible. Upload file here.", tools)).toBe(true);
+      expect(
+        looksLikeRefusedPlan(
+          "Tôi sẽ kiểm tra trực tiếp bằng công cụ shell của mình thay vì chỉ xuất lệnh PowerShell để máy khác chạy.",
+          tools
+        )
+      ).toBe(true);
+      expect(
+        looksLikeRefusedPlan(
+          "Tôi cũng không xuất một khối PowerShell để client bên ngoài tự thực thi thay cho công cụ của mình.",
+          tools
+        )
+      ).toBe(true);
       expect(looksLikeRefusedPlan("```powershell\nGet-ChildItem\n```", tools)).toBe(false);
       expect(looksLikeRefusedPlan("", tools)).toBe(false);
     });
@@ -176,17 +251,17 @@ describe("muse-web shell tool protocol", () => {
       expect(prompt).not.toContain("tool_calls");
     });
 
-    it("asks for a powershell block and names the client shell tool", () => {
+    it("asks for a powershell block naturally without triggering client-proxy refusal", () => {
       const prompt = buildMuseToolPrompt(messages, { requestedTools: tools });
       expect(prompt).toContain("powershell");
-      expect(prompt).toContain("`bash` tool");
       expect(prompt).toContain(MUSE_HATCH_TOOL_GUARD);
+      expect(prompt).not.toContain("The client maps your block");
     });
 
-    it("frames the current turn as a shell task so Muse does not substitute its own VM", () => {
+    it("frames the current turn as a PowerShell developer request rather than agent proxy", () => {
       const prompt = buildMuseToolPrompt(messages, { requestedTools: tools });
-      expect(prompt).toContain("Nhiệm vụ shell:");
-      expect(prompt).toContain("Trả về một lệnh PowerShell.");
+      expect(prompt).toContain("viết giúp tôi 1 khối ```powershell hoàn chỉnh");
+      expect(prompt).not.toContain("Nhiệm vụ shell:");
     });
 
     it("leaves the user turn untouched when there is no shell tool", () => {
@@ -194,7 +269,7 @@ describe("muse-web shell tool protocol", () => {
         [{ role: "user", content: "Giải thích đoạn code này." }],
         { requestedTools: [readTool] }
       );
-      expect(prompt).not.toContain("Nhiệm vụ shell:");
+      expect(prompt).not.toContain("viết giúp tôi 1 khối ```powershell");
       expect(prompt).toContain("Giải thích đoạn code này.");
     });
 
@@ -207,8 +282,50 @@ describe("muse-web shell tool protocol", () => {
         ],
         { requestedTools: tools }
       );
-      expect(prompt).toContain("one ```powershell block");
+      expect(prompt).toContain("```powershell");
+      expect(prompt).toContain("văn bản thường");
       expect(prompt).not.toContain("cloud VM");
+    });
+
+    it("strips leaked <tool> contract blocks, neutralizes OpenCode tool mandates, and differentiates conversational asks", () => {
+      const pollutedSystem = [
+        {
+          role: "system",
+          content:
+            'The client application provides tools beyond your built-in ones. Emit <tool>{"name":"x","_nonce":"abc"}</tool>.',
+        },
+        {
+          role: "system",
+          content: "You are OpenCode, a coding agent.\nWorking directory: C:\\demo\nUse the bash tool carefully.",
+        },
+        { role: "user", content: "xin chào, bạn biết code không?" },
+      ];
+      const promptChat = buildMuseToolPrompt(pollutedSystem, { requestedTools: tools });
+      expect(promptChat).not.toContain("<tool>");
+      expect(promptChat).not.toContain("_nonce");
+      expect(promptChat).not.toContain("You are OpenCode");
+      expect(promptChat).not.toContain("Use the bash tool");
+      expect(promptChat).toContain("Working directory: C:\\demo");
+      expect(promptChat).toContain("<developer_project_context>");
+      expect(promptChat).not.toContain("viết giúp tôi 1 khối ```powershell");
+      expect(sanitizeSystemPromptForShellMuse(["Working directory: C:\\app"])).toContain("Working directory: C:\\app");
+
+      expect(shouldFrameAsShellTask("xin chào")).toBe(false);
+      expect(shouldFrameAsShellTask("bạn biết code không?")).toBe(false);
+      expect(shouldFrameAsShellTask("Tạo file C:\\a.txt")).toBe(true);
+      expect(shouldFrameAsShellTask("Tóm tắt ngắn gọn 2 câu, không cần chạy thêm lệnh nào.")).toBe(false);
+
+      const deltaTool = buildMuseDeltaPrompt(
+        [{ role: "tool", tool_call_id: "c1", content: "PASS_MUSE_MATH" }],
+        { hasTools: true, requestedTools: tools }
+      );
+      expect(deltaTool).toContain("không kèm code block");
+
+      const deltaQuestion = buildMuseDeltaPrompt(
+        [{ role: "user", content: "Tóm tắt 2 câu việc vừa làm, không cần chạy thêm lệnh nào." }],
+        { hasTools: true, requestedTools: tools }
+      );
+      expect(deltaQuestion).toContain("Trả lời trực tiếp bằng văn bản thường");
     });
   });
 
@@ -251,7 +368,28 @@ describe("muse-web shell tool protocol", () => {
       expect(needsShellEncoding("@echo off\ntype a.txt")).toBe(false);
       expect(needsShellEncoding("#!/bin/sh\ncat a.txt")).toBe(false);
       expect(needsShellEncoding("sudo apt-get install foo")).toBe(false);
+      expect(needsShellEncoding("cat << 'EOF'\nhello\nEOF")).toBe(false);
+      expect(needsShellEncoding("grep -rn 'foo' src/")).toBe(false);
+      expect(needsShellEncoding("sed -i 's/a/b/g' file.txt")).toBe(false);
       expect(withShellEncoding("@echo off\ntype a.txt")).toBe("@echo off\ntype a.txt");
+
+      const posixBashTool = {
+        type: "function",
+        function: {
+          name: "bash",
+          description: "Execute command in POSIX shell (Git Bash).",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+        },
+      };
+      const posixCalls = [
+        {
+          id: "p-0",
+          type: "function",
+          function: { name: "bash", arguments: JSON.stringify({ command: "echo ok" }) },
+        },
+      ];
+      applyShellEncoding(posixCalls, [posixBashTool]);
+      expect(JSON.parse(posixCalls[0].function.arguments).command).toBe("echo ok");
     });
 
     it("ignores empty and non-string commands", () => {
@@ -292,6 +430,38 @@ describe("muse-web shell tool protocol", () => {
       const command = "Set-Content -Path 'C:\\a.txt' -Value 'chào'";
       const { toolCalls } = parseShellToolCalls("```powershell\n" + command + "\n```", tools, "muw");
       expect(JSON.parse(toolCalls[0].function.arguments).command).toBe(command);
+    });
+  });
+
+  describe("Pha 3 DOM sanitization, dynamic backtick fencing & C# action cues", () => {
+    it("cleans NBSP and zero-width chars and unwraps identical [url](url) links in extracted shell commands", () => {
+      const dirtyCmd =
+        "curl\u00A0[https://example.com/health](https://example.com/health)\u200B && " +
+        "echo\uFEFF '[Docs](https://example.com/docs)'";
+      const { toolCalls } = parseShellToolCalls("```powershell\n" + dirtyCmd + "\n```", tools, "muw");
+      expect(toolCalls).toHaveLength(1);
+      const parsedCmd = JSON.parse(toolCalls[0].function.arguments).command;
+      expect(parsedCmd).not.toContain("\u00A0");
+      expect(parsedCmd).not.toContain("\u200B");
+      expect(parsedCmd).not.toContain("\uFEFF");
+      expect(parsedCmd).toContain("curl https://example.com/health");
+      expect(parsedCmd).toContain("[Docs](https://example.com/docs)");
+    });
+
+    it("dynamically fences `<pre>` code blocks beyond 4 backticks and strips NBSP/zero-width in dom.js", () => {
+      expect(dom.CHAT_STATE).toContain("\\u00A0");
+      expect(dom.CHAT_STATE).toContain("Math.max(3, maxTicks + 1)");
+      const script = dom.readChatStateScript("req-fence");
+      expect(script).toContain("Math.max(3, maxTicks + 1)");
+    });
+
+    it("recognizes C#/.NET extensions and coding keywords without misclassifying greetings or titles", () => {
+      expect(shouldFrameAsShellTask("code giúp mình Program.cs demo httpclient")).toBe(true);
+      expect(shouldFrameAsShellTask("dotnet build MiniNetDemo.csproj")).toBe(true);
+      expect(shouldFrameAsShellTask("viết demo C# gọi API")).toBe(true);
+      expect(shouldFrameAsShellTask("bạn biết code không")).toBe(false);
+      expect(shouldFrameAsShellTask("xin chào")).toBe(false);
+      expect(shouldFrameAsShellTask("Generate a concise title for this chat")).toBe(false);
     });
   });
 });

@@ -17,10 +17,21 @@ import {
   getMuseSlotTtlMs,
   ONE_SHOT_IDLE_TTL_MS,
   pruneExpiredMuseSessions,
+  releaseMusePendingDelete,
   resetMuseSessionStoreForTests,
   saveMuseConversationState,
   SESSION_TTL_MS,
 } from "open-sse/executors/muse-web/sessionStore.js";
+import {
+  MuseWebExecutor,
+  resetMuseCleanupRegistryForTests,
+  resolveMuseCleanupConnection,
+} from "open-sse/executors/muse-web.js";
+import {
+  acquireAccountLease,
+  resetMuseTabPoolForTests,
+  resolveMuseAccountKey,
+} from "open-sse/executors/muse-web/tabPool.js";
 import {
   runMuseCleanupPass,
   deleteMuseThreadNow,
@@ -48,8 +59,10 @@ beforeEach(() => {
   configureMuseSessionStorePersistenceForTests(path.join(tmpDir, "sessions.json"));
 });
 
-afterEach(() => {
+afterEach(async () => {
   stopMuseCleanupSweeper();
+  resetMuseCleanupRegistryForTests();
+  await resetMuseTabPoolForTests();
   resetMuseSessionStoreForTests();
   configureMuseSessionStorePersistenceForTests(undefined);
   try {
@@ -433,5 +446,100 @@ describe("resolveMuseHistoryCleanupSetting", () => {
 describe("ensureMuseCleanupSweeperStarted", () => {
   it("does not start a timer under vitest", () => {
     expect(ensureMuseCleanupSweeperStarted()).toBe(false);
+  });
+
+  it("defers queued deletes without consuming attempts when resolveConnection returns { defer: true }", async () => {
+    enqueueMusePendingDelete({ sessionId: THREAD_A, connectionId: "conn-defer" });
+    enqueueMusePendingDelete({ sessionId: THREAD_B, connectionId: "conn-ready" });
+
+    const deletedIds = [];
+    const mockGateway = {
+      requestJson: vi.fn(async (_verb, p, body) => {
+        if (p === "/api/session/list") {
+          return { status: 200, text: JSON.stringify({ ok: true, result: { sessions: [] } }) };
+        }
+        if (p === "/api/session/delete") {
+          deletedIds.push(body?.session_id);
+        }
+        return { status: 200, text: JSON.stringify({ ok: true }) };
+      }),
+      close: vi.fn(),
+    };
+
+    const resolveConnection = vi.fn(async (connId) => {
+      if (connId === "conn-defer") return { defer: true };
+      return { gateway: mockGateway };
+    });
+
+    const pass1 = await runMuseCleanupPass({
+      resolveConnection,
+      interCallDelayMs: 0,
+      historyCleanupMode: "auto",
+    });
+    expect(pass1).toMatchObject({ skipped: false, attempted: 1, deleted: 1, failed: 0, deferred: 1 });
+    expect(deletedIds).toEqual([THREAD_B]);
+
+    // THREAD_A stays queued with attempts = 0 and was released from inFlightDeletes.
+    const remaining = getMusePendingDeletes();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({ sessionId: THREAD_A, attempts: 0 });
+
+    // Second pass (after manual release check too) deletes THREAD_A once un-deferred.
+    expect(releaseMusePendingDelete(THREAD_A)).toBe(false);
+    const pass2 = await runMuseCleanupPass({
+      resolveConnection: async () => ({ gateway: mockGateway }),
+      interCallDelayMs: 0,
+      historyCleanupMode: "auto",
+    });
+    expect(pass2).toMatchObject({ skipped: false, attempted: 1, deleted: 1, failed: 0, deferred: 0 });
+    expect(getMusePendingDeletes()).toHaveLength(0);
+  });
+
+  it("maintains per-connection cleanup registry across accounts and defers when busy", async () => {
+    const credsA = {
+      connectionId: "conn-multi-a",
+      apiKey: "hatch_sess=sess_alpha; hatch_native_auth_device=dev_alpha",
+    };
+    const credsB = {
+      connectionId: "conn-multi-b",
+      apiKey: "hatch_sess=sess_beta; hatch_native_auth_device=dev_beta",
+    };
+    const keyA = resolveMuseAccountKey(credsA.connectionId, credsA.apiKey);
+
+    const executor = new MuseWebExecutor();
+    for (const creds of [credsA, credsB]) {
+      await executor
+        .execute({
+          model: "muse-chat",
+          body: { messages: [{ role: "user", content: "hi" }] },
+          stream: false,
+          credentials: creds,
+          signal: AbortSignal.abort(),
+        })
+        .catch(() => {});
+    }
+
+    const releaseA = await acquireAccountLease(keyA);
+    try {
+      await expect(
+        resolveMuseCleanupConnection("conn-multi-a", { sessionId: THREAD_A })
+      ).resolves.toMatchObject({ defer: true });
+
+      const resolvedB = await resolveMuseCleanupConnection("conn-multi-b", { sessionId: THREAD_B });
+      expect(resolvedB.defer).toBeFalsy();
+      expect(resolvedB.cookieHeader).toContain("sess_beta");
+    } finally {
+      releaseA();
+    }
+
+    const resolvedAIdle = await resolveMuseCleanupConnection("conn-multi-a", {
+      sessionId: THREAD_A,
+    });
+    expect(resolvedAIdle.defer).toBeFalsy();
+    expect(resolvedAIdle.cookieHeader).toContain("sess_alpha");
+
+    await expect(
+      resolveMuseCleanupConnection("conn-unregistered", { sessionId: THREAD_A })
+    ).resolves.toMatchObject({ missing: true });
   });
 });
