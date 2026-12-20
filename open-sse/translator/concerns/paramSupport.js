@@ -85,8 +85,8 @@ function clampNumber(body, key, ceiling) {
 // content, no tool_calls — instead of a validation error. Coerce them back to
 // numbers. exclusiveMinimum/exclusiveMaximum stay untouched: booleans in
 // draft-04, numbers in draft-06+, and coercing a boolean would make it 0/1.
-const NUMERIC_SCHEMA_KEYWORDS = /^(min|max)(imum|Length|Items|Properties)$|^multipleOf$/;
-const coerceSchemaNumbers = (node) => {
+export const NUMERIC_SCHEMA_KEYWORDS = /^(min|max)(imum|Length|Items|Properties)$|^multipleOf$/;
+export const coerceSchemaNumbers = (node) => {
   if (Array.isArray(node)) return void node.forEach(coerceSchemaNumbers);
   if (!node || typeof node !== "object") return;
   for (const key of Object.keys(node)) {

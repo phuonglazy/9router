@@ -6,6 +6,7 @@ import { ROLE, GEMINI_ROLE, OPENAI_BLOCK } from "../schema/index.js";
 import { budgetToEffort } from "../concerns/thinking.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { AntigravityInlineDataError } from "../errors.js";
+import { coerceSchemaNumbers } from "../concerns/paramSupport.js";
 
 // Convert Antigravity request to OpenAI format
 // Antigravity body: { project, model, userAgent, requestType, requestId, request: { contents, systemInstruction, tools, toolConfig, generationConfig, sessionId } }
@@ -85,13 +86,13 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   return result;
 }
 
-// Recursively convert Antigravity schema types (OBJECT, STRING, etc.) to lowercase
-// and strip unsupported fields like enumDescriptions
+// Recursively convert Antigravity schema types (OBJECT, STRING, etc.) to lowercase,
+// strip unsupported fields like enumDescriptions, and coerce stringified numeric
+// protobuf constraints ("maxItems": "12") back to JSON numbers for OpenAI/Codex.
 function normalizeSchemaTypes(schema) {
   if (!schema || typeof schema !== "object") return schema;
 
   const result = Array.isArray(schema) ? [...schema] : { ...schema };
-
 
   if (typeof result.type === "string") {
     result.type = result.type.toLowerCase();
@@ -99,7 +100,6 @@ function normalizeSchemaTypes(schema) {
 
   // Strip enumDescriptions — not supported by upstream APIs
   delete result.enumDescriptions;
-
 
   if (result.properties) {
     const normalized = {};
@@ -113,6 +113,17 @@ function normalizeSchemaTypes(schema) {
     result.items = normalizeSchemaTypes(result.items);
   }
 
+  for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
+    if (Array.isArray(result[key])) {
+      result[key] = result[key].map(normalizeSchemaTypes);
+    }
+  }
+
+  if (result.additionalProperties && typeof result.additionalProperties === "object") {
+    result.additionalProperties = normalizeSchemaTypes(result.additionalProperties);
+  }
+
+  coerceSchemaNumbers(result);
   return result;
 }
 

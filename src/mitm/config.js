@@ -1,6 +1,7 @@
 // All intercepted domains + URL patterns per tool
 
 const fs = require("fs");
+const zlib = require("zlib");
 
 const IS_DEV = process.env.NODE_ENV === "development";
 
@@ -173,23 +174,42 @@ function extractModel(url, body) {
   const urlMatch = url.match(/\/models\/([^/:]+)/);
   const urlModel = urlMatch?.[1] || null;
 
-  if (isBinaryData(body)) return urlModel;
+  let effectiveBody = body;
+  if (Buffer.isBuffer(effectiveBody) && effectiveBody.length >= 2 && effectiveBody[0] === 0x1f && effectiveBody[1] === 0x8b) {
+    try {
+      effectiveBody = zlib.gunzipSync(effectiveBody);
+    } catch {
+      /* keep raw if invalid gzip */
+    }
+  }
+
+  if (isBinaryData(effectiveBody)) return urlModel;
 
   try {
-    const parsed = JSON.parse(body.toString());
+    const parsed = JSON.parse(effectiveBody.toString());
     if (parsed.conversationState) {
       return parsed.conversationState.currentMessage?.userInputMessage?.modelId || null;
     }
     const model = urlModel || parsed.model || null;
     const cleanModelName = String(model).replace(/^models\//, "");
+    const rawLevel = parsed.request?.generationConfig?.thinkingConfig?.thinkingLevel
+      || parsed.generationConfig?.thinkingConfig?.thinkingLevel;
+    const lowerLevel = String(rawLevel || "").toLowerCase();
+
     if (cleanModelName === "gemini-3.6-flash-tiered" || cleanModelName === "gemini-3.7-flash-tiered" || cleanModelName === "gemini-3.8-flash-tiered") {
       const ver = cleanModelName.includes("3.8") ? "3.8" : cleanModelName.includes("3.7") ? "3.7" : "3.6";
-      const rawLevel = parsed.request?.generationConfig?.thinkingConfig?.thinkingLevel
-        || parsed.generationConfig?.thinkingConfig?.thinkingLevel;
-      const level = ["high", "medium", "low"].includes(String(rawLevel).toLowerCase())
-        ? String(rawLevel).toLowerCase()
-        : "medium";
+      const level = ["high", "medium", "low"].includes(lowerLevel) ? lowerLevel : "medium";
       return `gemini-${ver}-flash-${level}`;
+    }
+    if (cleanModelName === "gemini-4-hydrogen-tiered" || cleanModelName === "gemini-4-neon-tiered") {
+      const family = cleanModelName.includes("hydrogen") ? "hydrogen" : "neon";
+      const level = ["xhigh", "high", "medium", "low"].includes(lowerLevel) ? lowerLevel : "high";
+      return `gemini-4-${family}-${level}`;
+    }
+    if (cleanModelName === "gemini-4-carbon-tiered" || cleanModelName === "gemini-4-argon-tiered") {
+      const family = cleanModelName.includes("carbon") ? "carbon" : "argon";
+      const level = ["high", "medium", "low"].includes(lowerLevel) ? lowerLevel : "high";
+      return `gemini-4-${family}-${level}`;
     }
     return model;
   } catch {

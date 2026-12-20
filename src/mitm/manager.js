@@ -77,10 +77,14 @@ function ensureRuntimeServer(bundledPath) {
     const runtimeDir = path.join(DATA_DIR, "runtime", "mitm");
     const runtimeServer = path.join(runtimeDir, "server.js");
 
-    // Skip copy if sizes match (bundle unchanged since last run)
+    // Skip copy only if both size and mtime match (avoid stale runtime server.js after upgrade)
     if (fs.existsSync(runtimeServer)) {
       try {
-        if (fs.statSync(bundledPath).size === fs.statSync(runtimeServer).size) return runtimeServer;
+        const bStat = fs.statSync(bundledPath);
+        const rStat = fs.statSync(runtimeServer);
+        if (bStat.size === rStat.size && Math.floor(bStat.mtimeMs) <= Math.floor(rStat.mtimeMs)) {
+          return runtimeServer;
+        }
       } catch { /* recopy */ }
     }
 

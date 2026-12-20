@@ -6,7 +6,7 @@ const path = require("path");
 const dns = require("dns");
 const { promisify } = require("util");
 const { execSync } = require("child_process");
-const { log, err, dumpRequest, createResponseDumper, clearDumpDir } = require("./logger");
+const { log, err, dumpRequest, createResponseDumper, clearDumpDir, decodeBody } = require("./logger");
 const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, getToolForHost, isChatRequest, extractModel } = require("./config");
 const { DATA_DIR, MITM_DIR } = require("./paths");
 const { generateCert, getCertForDomain } = require("./cert/generate");
@@ -320,7 +320,13 @@ const server = https.createServer(sslOptions, async (req, res) => {
       return handlers[tool].intercept(req, res, bodyBuffer, null, passthrough);
     }
 
-    const model = extractModel(req.url, bodyBuffer);
+    const contentEnc = req.headers["content-encoding"];
+    const looksGzip = bodyBuffer.length >= 2 && bodyBuffer[0] === 0x1f && bodyBuffer[1] === 0x8b;
+    const decodedBody = contentEnc || looksGzip
+      ? decodeBody(bodyBuffer, contentEnc || "gzip")
+      : bodyBuffer;
+
+    const model = extractModel(req.url, decodedBody);
 
     // Intentional passthrough: some models must never be re-routed (e.g. Antigravity
     // tab-autocomplete) so latency-critical inline completion stays native. Silent — this
@@ -331,10 +337,13 @@ const server = https.createServer(sslOptions, async (req, res) => {
 
     const mappedModel = getMappedModel(tool, model);
     if (!mappedModel) {
+      if (process.env.DEBUG_MITM) {
+        log(`[${tool}] passthrough unmapped model=${model || "<none>"} url=${req.url}`);
+      }
       return passthrough(req, res, bodyBuffer);
     }
 
-    return handlers[tool].intercept(req, res, bodyBuffer, mappedModel, passthrough);
+    return handlers[tool].intercept(req, res, decodedBody, mappedModel, passthrough);
   } catch (e) {
     err(`Unhandled error: ${e.message}`);
     if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });
